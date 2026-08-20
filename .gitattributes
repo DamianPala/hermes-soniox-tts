@@ -1,0 +1,2 @@
+# CI runs on Linux and Windows, so keep line endings deterministic in the repo.
+* text=auto eol=lf

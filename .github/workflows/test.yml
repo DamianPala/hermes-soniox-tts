@@ -1,0 +1,83 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # Windows is in the matrix on purpose: the plugin runs inside Hermes
+    # Desktop, and writing the audio file is the part most likely to diverge
+    # there.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # `requests` is the plugin's only non-stdlib import, and Hermes already
+      # ships it. Without a hermes-agent checkout the suite installs stub
+      # modules and skips the handful of Hermes-specific assertions.
+      - run: pip install requests
+      - run: python test_soniox_tts.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff pyyaml
+      - run: ruff check .
+      - name: Lint plugin manifest
+        run: |
+          python - <<'PY'
+          import sys
+          import yaml
+
+          # Kept in sync with _KNOWN_MANIFEST_FIELDS in hermes_cli/plugins.py:
+          # an unknown key is not fatal for Hermes, but it warns on load.
+          KNOWN = {
+              "name", "version", "description", "author", "requires_env",
+              "provides_tools", "provides_hooks", "kind", "hooks", "label",
+              "optional_env", "platforms", "external_dependencies",
+              "pip_dependencies", "provides_browser_providers",
+              "provides_web_providers", "manifest_version", "api_version",
+              "requires_plugins", "python_dependencies", "config_schema",
+              "license", "homepage", "tags", "capabilities", "emits",
+              "listens", "hermes", "depends",
+          }
+          VALID_KINDS = {
+              "standalone", "backend", "exclusive", "platform", "model-provider",
+          }
+
+          manifest = yaml.safe_load(open("plugin.yaml", encoding="utf-8"))
+          errors = []
+
+          unknown = set(manifest) - KNOWN
+          if unknown:
+              errors.append(f"unknown manifest fields: {sorted(unknown)}")
+          if manifest.get("kind") not in VALID_KINDS:
+              errors.append(f"invalid kind: {manifest.get('kind')!r}")
+          if int(manifest.get("manifest_version", 1)) > 2:
+              errors.append("manifest_version exceeds the supported version (2)")
+          if not manifest.get("name"):
+              errors.append("name is required; it decides the install directory")
+
+          # The installer copies *.example files to their stem, so a file named
+          # `.env.example` would materialise a `.env` inside the plugin dir.
+          import pathlib
+          for path in pathlib.Path(".").glob("*.example"):
+              errors.append(f"{path} would be auto-copied to {path.stem} on install")
+
+          for error in errors:
+              print(f"error: {error}")
+          sys.exit(1 if errors else 0)
+          PY

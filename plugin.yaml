@@ -1,0 +1,24 @@
+name: soniox-tts
+version: 1.0.0
+kind: backend
+# The runtime loader understands manifest v2, but `hermes plugins install`
+# hard-rejects anything above its own _SUPPORTED_MANIFEST_VERSION = 1, so
+# declaring 2 would break the documented install one-liner. The v2 metadata
+# fields below (license, homepage, tags) are parsed regardless of version.
+manifest_version: 1
+description: >-
+  Soniox text-to-speech backend. Sends the text to the Soniox synthesis
+  endpoint and writes the returned audio to the file Hermes asked for.
+  Inert unless tts.provider is set to `soniox`.
+author: Damian Pala
+license: MIT
+homepage: https://github.com/DamianPala/hermes-soniox-tts
+tags:
+  - tts
+  - speech
+  - soniox
+requires_env:
+  - name: SONIOX_API_KEY
+    description: Soniox API key (shared with the soniox-stt plugin)
+    url: https://console.soniox.com/
+    secret: true
