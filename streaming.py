@@ -58,6 +58,10 @@ DEFAULT_LANGUAGE = "en"
 DEFAULT_REGION = "us"
 SPEED_BOUNDS = (0.7, 1.3)
 
+# tts.soniox.language_detection (opt-in, see language_id.py): free additions
+# to the candidate set, since each is near-certain from its script alone.
+DETECT_SCRIPT_CERTAIN = frozenset({"ar", "ja", "ko", "zh", "ru", "uk"})
+
 # Real-time synthesis has its own hosts, one per key region — a key from an EU
 # console project against the US host is a plain 401.
 REGION_WS_URLS = {
@@ -218,19 +222,72 @@ def _text_messages(text: str, stream_id: str) -> list[dict[str, Any]]:
     ]
 
 
-def _config_message(cfg: dict[str, Any], api_key: str, stream_id: str) -> dict[str, Any]:
+def _detect_candidates(cfg: dict[str, Any], supported: frozenset[str]) -> frozenset[str]:
+    """Mirrors the file backend's helper of the same name; see there for the rationale."""
+    configured = frozenset(
+        str(code).strip().lower() for code in (cfg.get("detect_languages") or [])
+    ) & supported
+    if configured:
+        return configured
+    base_language = _text_value(cfg.get("language"), default=DEFAULT_LANGUAGE).lower()
+    return frozenset({base_language, "en"}) | DETECT_SCRIPT_CERTAIN
+
+
+def _language_id_module() -> Any:
+    """Import ``language_id``, tolerating every way this file gets loaded.
+
+    The relative import is what a real Hermes plugin load resolves, exactly
+    like the file backend's. A standalone load (tests, `python streaming.py`
+    directly) has no parent package for that to work against, so a plain
+    absolute import is tried next -- language_id.py sits next to this file,
+    so it resolves whenever this file's own directory is importable. Both
+    failing means detection is off, never a broken stream.
+    """
+    try:
+        from . import language_id
+
+        return language_id
+    except ImportError:
+        pass
+    try:
+        import language_id
+
+        return language_id
+    except ImportError:
+        return None
+
+
+def _detect_language(text: str, cfg: dict[str, Any]) -> str | None:
+    """Detect *text*'s language once, or None to keep the sticky/configured one.
+
+    Opt-in via ``tts.soniox.language_detection`` (default off).
+    """
+    if not _is_true(cfg.get("language_detection")):
+        return None
+    language_id = _language_id_module()
+    if language_id is None:
+        return None
+    return language_id.detect(text, _detect_candidates(cfg, language_id.SUPPORTED_LANGUAGES))
+
+
+def _config_message(
+    cfg: dict[str, Any], api_key: str, stream_id: str, *, language: str | None = None
+) -> dict[str, Any]:
     """Build the opening frame from ``tts.soniox.*``.
 
     The streaming dispatcher passes no per-call voice or model override, so
     unlike the file backend there is nothing to reconcile here. Every job
     sends one, shared connection or not: the ``stream_id`` it opens is what
     the server's frames are addressed to.
+
+    *language* is this sentence's detected (or sticky) language, if detection
+    ran and resolved one; it wins over ``tts.soniox.language``.
     """
     message: dict[str, Any] = {
         "api_key": api_key,
         "model": _text_value(cfg.get("model"), default=DEFAULT_MODEL),
         "voice": _text_value(cfg.get("voice"), default=DEFAULT_VOICE),
-        "language": _text_value(cfg.get("language"), default=DEFAULT_LANGUAGE),
+        "language": language or _text_value(cfg.get("language"), default=DEFAULT_LANGUAGE),
         "audio_format": AUDIO_FORMAT,
         "sample_rate": SAMPLE_RATE,
         "stream_id": stream_id,
@@ -478,6 +535,11 @@ class SonioxStreamer(_StreamingBase):
         self._inflight: set[_Job] = set()
         self._socket: Any = None
         self._stale: deque[str] = deque(maxlen=STALE_STREAM_MEMORY)
+        # Last successfully detected language, used by an unresolved sentence
+        # until a later one resolves. stream() calls are sequential on one
+        # instance -- one streamer serves one reply -- so a plain attribute
+        # is fine; nothing else touches it concurrently.
+        self._sticky_language: str | None = None
 
     @staticmethod
     def available() -> bool:
@@ -500,7 +562,13 @@ class SonioxStreamer(_StreamingBase):
         url = _url_for(cfg)
         api_key = _key_for(cfg)
         stream_id = uuid.uuid4().hex
-        messages = [_config_message(cfg, api_key, stream_id)]
+
+        detected = _detect_language(text, cfg)
+        if detected is not None:
+            self._sticky_language = detected
+        language = detected or self._sticky_language
+
+        messages = [_config_message(cfg, api_key, stream_id, language=language)]
         messages.extend(_text_messages(text, stream_id))
         job = _Job(url, messages, stream_id)
 

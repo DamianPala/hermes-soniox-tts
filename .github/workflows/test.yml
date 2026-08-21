@@ -27,6 +27,7 @@ jobs:
       - run: pip install requests
       - run: python test_soniox_tts.py
       - run: python test_soniox_streaming.py
+      - run: python test_language_id.py
 
   lint:
     runs-on: ubuntu-latest

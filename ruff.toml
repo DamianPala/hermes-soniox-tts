@@ -10,3 +10,10 @@ select = ["E4", "E7", "E9", "F", "W", "I", "UP", "B", "BLE", "RUF"]
 # RUF005: `HAPPY_PATH[:4] + [response]` in the tests reads better than
 # iterable unpacking; scripting a response sequence is exactly concatenation.
 ignore = ["RUF005"]
+
+[lint.per-file-ignores]
+# language_id.py and its tests carry real Cyrillic, Turkish and CJK text as
+# data (marker chars, stopwords, corpus sentences) -- ruff's confusable-
+# character checks fire on every one of them, which is the point, not a bug.
+"language_id.py" = ["RUF001", "RUF002", "RUF003"]
+"test_language_id.py" = ["RUF001", "RUF002", "RUF003"]

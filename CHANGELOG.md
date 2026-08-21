@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.3.0 (2026-08-21)
+
+- Opt-in automatic language detection: `tts.soniox.language_detection`
+  (default `false`) detects the reply's actual language instead of always
+  using the static `tts.soniox.language`, so an English answer no longer
+  gets spoken with the configured Polish (or any other) delivery. New
+  module `language_id.py`, pure standard-library and zero-dependency.
+- Detection is a deterministic tiered heuristic: noise stripping (URLs,
+  e-mails, code spans, digits never vote) first, then a script tier
+  (Japanese kana, Korean Hangul, Han, Arabic decide on sight), a Cyrillic
+  tier (Ukrainian vs Russian marker letters, stopword fallback), a Latin
+  diacritic-marker tier (decisive only when a character is unique within
+  the active candidate set, computed fresh per call), and a stopword vote
+  (pairwise-disjoint word lists, requiring at least two hits and a strict
+  majority). Ambiguous or too-short text resolves to `None` rather than
+  guessing, and falls back to the configured language.
+- `tts.soniox.language_detection` (default `false`) gates detection;
+  `tts.soniox.detect_languages` (default unset) overrides the candidate
+  set detection chooses from. Left unset, the default is `{tts.soniox.language,
+  en}` plus the languages that are near-certain from script alone (`ar`,
+  `ja`, `ko`, `zh`, `ru`, `uk`).
+- 16 supported languages, the Hermes-UX languages Soniox can speak: `af`,
+  `ar`, `de`, `en`, `es`, `fr`, `hu`, `it`, `ja`, `ko`, `pl`, `pt`, `ru`,
+  `tr`, `uk`, `zh`. Traditional Chinese folds into `zh`; Irish (`ga`) is
+  absent because Soniox cannot speak it.
+- One-shot synthesis detects once on the full text, before any splitting,
+  so every parallel sub-chunk of a long reply shares one language.
+  Streaming detects per sentence, with a sticky fallback: an unresolved
+  sentence keeps the previous sentence's detected language, and before any
+  sentence has resolved, `tts.soniox.language` is used.
+- Does not fix a single foreign word embedded in an otherwise
+  single-language sentence (e.g. "rabbit" inside a Polish sentence). That
+  is the TTS model's own language-mixing behavior on Soniox's side and is
+  nondeterministic. Fixes whole replies, and per-sentence switching in
+  voice chat, spoken in the wrong language.
+- `ruff.toml` gained per-file ignores (`RUF001`-`RUF003`) for
+  `language_id.py` and `test_language_id.py`: the ambiguous-unicode checks
+  fire on legitimate Cyrillic, Turkish and CJK data.
+- Test suite grew from 339 to 403 tests: 230 in `test_soniox_tts.py`, 143
+  in `test_soniox_streaming.py`, and a new `test_language_id.py` with 30
+  tests, including a 160-sentence corpus across all 16 languages and a
+  full cross-language pair matrix. Still stdlib-only, no network.
+
 ## 1.2.0 (2026-08-21)
 
 - Persistent WebSocket connection for streamed replies: by default, one

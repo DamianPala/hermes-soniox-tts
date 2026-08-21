@@ -22,6 +22,8 @@ Key from an EU or Japan console project? Keys are region-bound, so also:
 hermes config set tts.soniox.region eu
 ```
 
+Assistant answers in more than one language? `hermes config set tts.soniox.language_detection true` picks the reply's actual language instead of always speaking it as `language`.
+
 If you skipped a prompt:
 
 - key: add `SONIOX_API_KEY=your_key_here` to `$HERMES_HOME/.env`, from

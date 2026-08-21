@@ -59,6 +59,11 @@ DEFAULT_VOICE = "Bryce"
 # voice, since every Soniox voice speaks all supported languages.
 DEFAULT_LANGUAGE = "en"
 
+# tts.soniox.language_detection (opt-in, see language_id.py): these are added
+# to the default candidate set for free, since each is near-certain from its
+# script alone and costs nothing to offer.
+DETECT_SCRIPT_CERTAIN = frozenset({"ar", "ja", "ko", "zh", "ru", "uk"})
+
 DEFAULT_TIMEOUT = 120.0
 TIMEOUT_BOUNDS = (30.0, 600.0)
 # Hermes puts no timeout around plugin synthesize(), so an unbounded request
@@ -282,6 +287,40 @@ def _parallel_chunks(text: str, cfg: dict[str, Any]) -> list[str]:
         return []
     chunks = _split_text(text)
     return chunks if len(chunks) >= 2 else []
+
+
+def _detect_candidates(cfg: dict[str, Any], supported: frozenset[str]) -> frozenset[str]:
+    """Languages worth trying, per ``tts.soniox.detect_languages`` or the default.
+
+    An explicit list replaces the default set outright, once filtered down to
+    codes ``language_id`` actually knows; a blank or fully-invalid list falls
+    back to {configured language, en} plus the script-certain languages,
+    which the caller gets for free.
+    """
+    configured = frozenset(
+        str(code).strip().lower() for code in (cfg.get("detect_languages") or [])
+    ) & supported
+    if configured:
+        return configured
+    base_language = _text_value(cfg.get("language"), default=DEFAULT_LANGUAGE).lower()
+    return frozenset({base_language, "en"}) | DETECT_SCRIPT_CERTAIN
+
+
+def _detect_language(text: str, cfg: dict[str, Any]) -> str | None:
+    """Detect *text*'s language once, or None to keep the configured one.
+
+    Opt-in via ``tts.soniox.language_detection`` (default off). ``language_id``
+    is imported lazily and its absence is not fatal: a plugin loaded outside
+    a package context (standalone tests, exotic loaders) just skips detection
+    rather than failing synthesis over it.
+    """
+    if not is_truthy_value(cfg.get("language_detection"), False):
+        return None
+    try:
+        from . import language_id
+    except ImportError:
+        return None
+    return language_id.detect(text, _detect_candidates(cfg, language_id.SUPPORTED_LANGUAGES))
 
 
 def _wav_pcm(audio: bytes) -> bytes:
@@ -542,7 +581,14 @@ class SonioxTTSProvider(TTSProvider):
                 f"(supported: {', '.join(sorted(REGION_URLS))})"
             )
 
-        payload = self._payload(text, cfg, voice=voice, model=model, speed=speed, format=format)
+        # Detected once, on the full text, before any splitting: every
+        # sub-chunk of a parallel synthesis has to share one language, or the
+        # joined audio would switch accent mid-file.
+        detected_language = _detect_language(text, cfg)
+        payload = self._payload(
+            text, cfg, voice=voice, model=model, speed=speed, format=format,
+            language=detected_language,
+        )
         read_timeout = _clamp(cfg.get("timeout"), DEFAULT_TIMEOUT, TIMEOUT_BOUNDS)
         chunks = _parallel_chunks(text, cfg)
         session = requests.Session()
@@ -624,6 +670,7 @@ class SonioxTTSProvider(TTSProvider):
         model: str | None,
         speed: float | None,
         format: str,
+        language: str | None = None,
     ) -> dict[str, Any]:
         """Build the request body.
 
@@ -631,12 +678,16 @@ class SonioxTTSProvider(TTSProvider):
         carry the flat ``tts.voice`` / ``tts.model`` / ``tts.speed`` values,
         which are often leftovers from whichever provider was configured
         before this one and name voices Soniox has never heard of.
+
+        *language* is the detector's result, if detection ran and resolved
+        one; it wins over ``tts.soniox.language`` so a detected reply is not
+        spoken with the configured accent.
         """
         payload: dict[str, Any] = {
             "text": text,
             "model": _text_value(cfg.get("model"), model, default=DEFAULT_MODEL),
             "voice": _text_value(cfg.get("voice"), voice, default=DEFAULT_VOICE),
-            "language": _text_value(cfg.get("language"), default=DEFAULT_LANGUAGE),
+            "language": language or _text_value(cfg.get("language"), default=DEFAULT_LANGUAGE),
             "audio_format": _audio_format(format),
         }
         rate = _speed(cfg.get("speed"), speed)

@@ -67,6 +67,8 @@ All keys live under `tts.soniox` in `$HERMES_HOME/config.yaml`:
 | `streaming` | `true` | Stream conversational replies over the real-time WebSocket instead of the file pipeline. `false` falls back to per-sentence synthesis |
 | `streaming_reuse_connection` | `true` | Keep one WebSocket connection open for a whole reply instead of one per sentence. `false` is the narrower escape hatch, for when `streaming` should stay on but connection reuse should not |
 | `parallel_synthesis` | `true` | Split one-shot text over 700 characters into concurrent sub-requests. `false` reverts to one request per call |
+| `language_detection` | `false` | Detect the reply's language instead of always using `language`, see [Language detection](#language-detection) |
+| `detect_languages` | | Candidate languages for detection. Unset uses the default set, see [Language detection](#language-detection) |
 | `timeout` | `120` | Seconds to wait for the audio. Clamped to 30-600; connect timeout is a fixed 10 |
 | `max_text_length` | `4000` | Read by Hermes, not by this plugin: characters per request before it splits the text. Lower it if long replies hit the 2-minute output cap |
 | `api_key` | | Overrides `SONIOX_API_KEY` |
@@ -104,6 +106,27 @@ Two independent optimizations, each with its own escape hatch.
 
 **Parallel synthesis, for long one-shot texts.** The Soniox synthesis endpoint only answers once generation is complete, so a long reply used to mean tens of seconds of waiting on one request. Past 700 characters in a single `synthesize()` call, the plugin now splits the text on sentence boundaries into roughly 500-character sub-chunks, fetches up to 4 of them concurrently as 24 kHz mono WAV, joins the PCM gaplessly and converts once at the end to the requested format via `ffmpeg`. This applies to every one-shot surface, the `text_to_speech` tool and the voice bubbles alike, and wall-clock time roughly divides by the number of concurrent chunks. Fetching sub-chunks as WAV also lets the plugin catch truncated generations: RIFF sizes are compared against the response body, which surfaces failures Soniox otherwise reports only in HTTP trailers that `requests` cannot see. Without a usable `ffmpeg` on the machine, the joined audio is written out as an honest `.wav` next to the requested path; Hermes uses the path this plugin returns, and voice-bubble conversion happens downstream anyway. Set `tts.soniox.parallel_synthesis: false` to revert to one request per call.
 
+## Language detection
+
+Soniox requires a `language` per request; it steers delivery and accent for the whole call, and there is no provider-side detection to fall back on. `tts.soniox.language` is otherwise static, so an assistant that answers in English while `language: pl` is configured gets that English reply read with Polish delivery. Set `tts.soniox.language_detection: true` to detect the reply's language instead of always using the configured one.
+
+Detection runs client-side, in `language_id.py`: a pure standard-library, zero-dependency, deterministic tiered heuristic (script tier for Japanese kana, Korean Hangul, Han, Arabic; Cyrillic tier for Ukrainian vs Russian markers; Latin diacritic markers; then a stopword vote requiring at least two hits and a strict majority). Ambiguous or too-short text (a bare "OK.", digits, a URL) resolves to `None` rather than guessing, at which point the configured language is used.
+
+It behaves differently per surface:
+
+- **One-shot** (`text_to_speech`, voice bubbles): detected once on the full text before any splitting, so every parallel sub-chunk of a long reply shares one language and the joined audio never switches accent mid-file.
+- **Streaming** (conversational voice chat): detected per sentence. An unresolved sentence keeps the previous sentence's language (sticky fallback); before any sentence has resolved, it falls back to `tts.soniox.language`.
+
+A detected language always wins over `tts.soniox.language`; an unresolved one falls back to it.
+
+The candidate set detection chooses from is `tts.soniox.detect_languages`, a list of two-letter codes. Left unset, the default is `{tts.soniox.language, en}` plus the languages that are near-certain from script alone and cost nothing to add (`ar`, `ja`, `ko`, `zh`, `ru`, `uk`). Restricting the candidate set is what keeps the heuristic sharp: enabling several closely related Latin languages at once (e.g. `es` and `pt` together) weakens it, since Romance stopword and marker sets overlap.
+
+16 languages are supported, the Hermes-UX languages Soniox can speak: `af`, `ar`, `de`, `en`, `es`, `fr`, `hu`, `it`, `ja`, `ko`, `pl`, `pt`, `ru`, `tr`, `uk`, `zh`. Traditional Chinese folds into `zh`; Irish (`ga`, a Hermes UX language) is absent because Soniox cannot speak it.
+
+Detection does not fix a single foreign word embedded in an otherwise single-language sentence (e.g. "rabbit" inside a Polish sentence). That is the TTS model's own language-mixing behavior on Soniox's side, and it is nondeterministic. What it does fix is a whole reply, or a whole sentence in voice chat, coming out in the wrong language.
+
+No new dependencies: `language_id.py` is standard-library only.
+
 ## Limits and privacy
 
 - The text leaves your machine, to the Soniox endpoint in your configured region. Nothing is cached locally; every synthesis is a fresh request, or several concurrent ones when parallel synthesis splits a long text.
@@ -116,9 +139,10 @@ Two independent optimizations, each with its own escape hatch.
 ```bash
 python test_soniox_tts.py
 python test_soniox_streaming.py
+python test_language_id.py
 ```
 
-339 tests total (210 in `test_soniox_tts.py`, 129 in `test_soniox_streaming.py`), no network: the config helpers run directly, and the HTTP and WebSocket flows run against scripted fakes. Without Hermes on the path, stub modules are installed and the Hermes-specific checks skip, so `pip install requests` is enough for CI.
+403 tests total (230 in `test_soniox_tts.py`, 143 in `test_soniox_streaming.py`, 30 in `test_language_id.py`), no network: the config helpers run directly, and the HTTP and WebSocket flows run against scripted fakes. `test_language_id.py` includes a 160-sentence corpus across all 16 supported languages and a full cross-language pair matrix. Without Hermes on the path, stub modules are installed and the Hermes-specific checks skip, so `pip install requests` is enough for CI.
 
 ## Troubleshooting
 
@@ -131,6 +155,8 @@ python test_soniox_streaming.py
 | `Soniox TTS failed (HTTP 413)` | The chunk asked for more than 2 minutes of audio. Lower `tts.soniox.max_text_length` |
 | Voice chat replies stutter, drop or error out only in conversation, not through `text_to_speech` | Problem in the real-time streaming path. Try `tts.soniox.streaming_reuse_connection: false` first, to rule out the shared connection; if that doesn't help, set `tts.soniox.streaming: false` to fall back to the per-sentence file pipeline while you investigate |
 | Spoken replies come back as `.wav` instead of the configured format | No usable `ffmpeg` on the machine to convert the joined audio from parallel synthesis. Install `ffmpeg`, or set `tts.soniox.parallel_synthesis: false` if you'd rather keep the original format at the cost of latency on long texts |
+| A reply comes out with the wrong accent, e.g. an English answer spoken with Polish delivery | `tts.soniox.language` is static and does not follow the reply's actual language. Enable `tts.soniox.language_detection: true` |
+| The wrong language gets picked on a short reply, or detection seems to do nothing | By design: text too short or too ambiguous to resolve (e.g. "OK.", digits, a URL) falls back to `tts.soniox.language` rather than guessing. Check that setting matches what you want as the default |
 
 ## License
 

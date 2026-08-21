@@ -51,6 +51,19 @@ tts:
     # Default: true
     # parallel_synthesis: false
 
+    # Detect the reply's actual language instead of always speaking it with
+    # the `language` above (e.g. an English reply no longer gets Polish
+    # delivery when `language: pl`). One-shot detects once per call;
+    # streaming detects per sentence, sticky across an unresolved one.
+    # Default: false
+    # language_detection: true
+
+    # Candidate languages for detection, replacing the default set (the
+    # configured language + en, plus script-certain languages). Keep this
+    # short and avoid mixing closely related Latin languages (e.g. es + pt)
+    # -- more candidates weakens the heuristic.
+    # detect_languages: [pl, en, de]
+
     # Seconds to wait for the audio. Clamped to 30-600; the connect timeout
     # is a fixed 10s. Hermes puts no timeout of its own around a plugin.
     # Default: 120

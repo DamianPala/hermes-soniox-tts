@@ -137,6 +137,10 @@ def _load_plugin():
         "soniox_tts_under_test", _PLUGIN_DIR / "__init__.py"
     )
     module = importlib.util.module_from_spec(spec)
+    # Registered before exec so the plugin's own `from . import language_id`
+    # (a relative import, since __init__.py denotes a package to importlib)
+    # can resolve its parent package by name, the same as a real import would.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -438,6 +442,90 @@ class Payload(unittest.TestCase):
             {"text", "model", "voice", "language", "audio_format", "speed", "reduce_silence"},
         )
 
+    def test_detected_language_kwarg_wins_over_config(self):
+        payload = sx.SonioxTTSProvider._payload(
+            "hi", {"language": "pl"}, voice=None, model=None, speed=None, format="mp3",
+            language="en",
+        )
+        self.assertEqual(payload["language"], "en")
+
+    def test_no_detected_language_falls_back_to_config(self):
+        payload = sx.SonioxTTSProvider._payload(
+            "hi", {"language": "pl"}, voice=None, model=None, speed=None, format="mp3",
+            language=None,
+        )
+        self.assertEqual(payload["language"], "pl")
+
+
+class DetectCandidates(unittest.TestCase):
+    """``tts.soniox.detect_languages`` vs the default candidate set."""
+
+    SUPPORTED = sx.DETECT_SCRIPT_CERTAIN | {"en", "pl", "de", "es"}
+
+    def candidates(self, cfg=None):
+        return sx._detect_candidates(cfg or {}, self.SUPPORTED)
+
+    def test_default_is_configured_language_plus_en_plus_script_certain(self):
+        self.assertEqual(
+            self.candidates({"language": "pl"}), {"pl", "en"} | sx.DETECT_SCRIPT_CERTAIN
+        )
+
+    def test_default_language_is_en_when_unset(self):
+        self.assertEqual(self.candidates(), {"en"} | sx.DETECT_SCRIPT_CERTAIN)
+
+    def test_explicit_list_replaces_the_default_outright(self):
+        self.assertEqual(self.candidates({"detect_languages": ["pl", "de"]}), {"pl", "de"})
+
+    def test_explicit_list_is_filtered_against_supported(self):
+        self.assertEqual(
+            self.candidates({"language": "es", "detect_languages": ["pl", "xx", "zz"]}),
+            {"pl"},
+        )
+
+    def test_a_fully_invalid_list_falls_back_to_the_default(self):
+        self.assertEqual(
+            self.candidates({"language": "pl", "detect_languages": ["xx", "zz"]}),
+            {"pl", "en"} | sx.DETECT_SCRIPT_CERTAIN,
+        )
+
+    def test_a_blank_list_falls_back_to_the_default(self):
+        self.assertEqual(
+            self.candidates({"language": "pl", "detect_languages": []}),
+            {"pl", "en"} | sx.DETECT_SCRIPT_CERTAIN,
+        )
+
+    def test_case_and_padding_in_the_list_are_normalized(self):
+        self.assertEqual(self.candidates({"detect_languages": [" PL ", "De"]}), {"pl", "de"})
+
+
+class DetectLanguage(unittest.TestCase):
+    """``_detect_language``: the knob gate and the ``language_id`` hookup."""
+
+    ENGLISH = "I will let you know when this is ready, thanks for your patience."
+    UNRESOLVED = "OK."
+
+    def test_off_by_default(self):
+        self.assertIsNone(sx._detect_language(self.ENGLISH, {}))
+
+    def test_off_on_a_falsy_value(self):
+        self.assertIsNone(sx._detect_language(self.ENGLISH, {"language_detection": "off"}))
+
+    def test_on_resolves_english_text(self):
+        cfg = {"language_detection": True}
+        self.assertEqual(sx._detect_language(self.ENGLISH, cfg), "en")
+
+    def test_on_but_unresolved_returns_none(self):
+        cfg = {"language_detection": True}
+        self.assertIsNone(sx._detect_language(self.UNRESOLVED, cfg))
+
+    def test_missing_language_id_degrades_to_none(self):
+        # A `None` entry in sys.modules is what CPython leaves behind after a
+        # real ImportError on that name, and makes the next import raise the
+        # same way without touching the filesystem.
+        cfg = {"language_detection": True}
+        with mock.patch.dict(sys.modules, {f"{sx.__name__}.language_id": None}):
+            self.assertIsNone(sx._detect_language(self.ENGLISH, cfg))
+
 
 class ApiKeyResolution(unittest.TestCase):
     """`tts.soniox.api_key` > env/.env/credential pool, and the import fallback."""
@@ -571,6 +659,43 @@ class Synthesize(SynthesizeBase):
                 result, _ = self.synthesize([_FakeResponse(body)], format=fmt)
                 self.assertEqual(self.output.read_bytes(), body)
                 self.assertEqual(result, str(self.output))
+
+
+class SynthesizeLanguageDetection(SynthesizeBase):
+    """``tts.soniox.language_detection`` end to end: text in, payload language out."""
+
+    ENGLISH = "I will let you know when this is ready, thanks for your patience."
+    UNRESOLVED = "OK."
+    POLISH = "Dziękuję bardzo za pomoc, wszystko jest już gotowe."
+
+    def language_of(self, text, cfg):
+        _, session = self.synthesize([_FakeResponse(MP3)], text=text, cfg=cfg)
+        return session.calls[0][2]["json"]["language"]
+
+    def test_knob_off_uses_the_configured_language_unchanged(self):
+        cfg = {"language": "pl", "language_detection": False}
+        self.assertEqual(self.language_of(self.ENGLISH, cfg), "pl")
+
+    def test_knob_absent_uses_the_configured_language(self):
+        self.assertEqual(self.language_of(self.ENGLISH, {"language": "pl"}), "pl")
+
+    def test_knob_on_english_text_detects_en(self):
+        cfg = {"language": "pl", "language_detection": True}
+        self.assertEqual(self.language_of(self.ENGLISH, cfg), "en")
+
+    def test_knob_on_unresolved_text_falls_back_to_the_configured_language(self):
+        cfg = {"language": "pl", "language_detection": True}
+        self.assertEqual(self.language_of(self.UNRESOLVED, cfg), "pl")
+
+    def test_detect_languages_replaces_the_default_set_and_is_filtered(self):
+        # detect_languages=[pl, xx]: xx is dropped as unsupported, and unlike
+        # the default set this does *not* union in "en" -- only pl competes.
+        cfg = {
+            "language": "en",
+            "language_detection": True,
+            "detect_languages": ["pl", "xx"],
+        }
+        self.assertEqual(self.language_of(self.POLISH, cfg), "pl")
 
 
 class SynthesizeGuards(SynthesizeBase):
@@ -1102,6 +1227,14 @@ class SynthesizeParallel(ParallelBase):
         _, session = self.synthesize([_FakeResponse(MP3)])
         self.assertEqual(len(session.calls), 1)
         self.assertNotIn("sample_rate", session.calls[0][2]["json"])
+
+    def test_language_detection_gives_every_sub_chunk_the_same_language(self):
+        # LONG_TEXT is detected once, up front, on the whole text -- every
+        # sub-chunk payload has to inherit that single result, not re-detect
+        # on its own slice, or the joined audio would switch accent mid-file.
+        _, session = self.run_parallel(cfg={"language": "pl", "language_detection": True})
+        languages = {payload["language"] for payload in session.payloads()}
+        self.assertEqual(languages, {"en"})
 
 
 class ParallelFailures(ParallelBase):

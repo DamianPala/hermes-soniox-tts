@@ -361,6 +361,66 @@ class ConfigFrame(StreamCase):
         self.assertTrue(stream_ids.pop())
 
 
+class LanguageDetection(StreamCase):
+    """``tts.soniox.language_detection`` and its per-instance sticky state."""
+
+    ENGLISH = "I will let you know when this is ready, thanks for your patience."
+    UNRESOLVED = "OK."
+    POLISH = "Dziękuję bardzo za pomoc, wszystko jest już gotowe."
+
+    def frame_language(self, text, **section):
+        _, socket = self.run_stream([audio_frame(b"pcm", end=True)], text=text, **section)
+        return self.frames(socket)[0]["language"]
+
+    def test_knob_off_uses_the_configured_language(self):
+        result = self.frame_language(self.ENGLISH, language="pl", language_detection=False)
+        self.assertEqual(result, "pl")
+
+    def test_knob_absent_uses_the_configured_language(self):
+        self.assertEqual(self.frame_language(self.ENGLISH, language="pl"), "pl")
+
+    def test_knob_on_detects_english(self):
+        result = self.frame_language(self.ENGLISH, language="pl", language_detection=True)
+        self.assertEqual(result, "en")
+
+    def test_knob_on_unresolved_text_falls_back_to_the_configured_language(self):
+        result = self.frame_language(self.UNRESOLVED, language="pl", language_detection=True)
+        self.assertEqual(result, "pl")
+
+    def test_sticky_language_survives_an_unresolved_sentence(self):
+        socket = self.install(
+            [audio_frame(b"one", end=True), audio_frame(b"two", end=True)]
+        )
+        streamer = self.streamer(
+            language="en", language_detection=True, detect_languages=["pl", "en"]
+        )
+        list(streamer.stream(self.POLISH))  # detects "pl", becomes sticky
+        list(streamer.stream(self.UNRESOLVED))  # unresolved -> sticky "pl", not config "en"
+        configs = [frame for frame in self.frames(socket) if "api_key" in frame]
+        self.assertEqual([frame["language"] for frame in configs], ["pl", "pl"])
+
+    def test_sticky_seed_falls_back_to_the_configured_language(self):
+        # The first sentence is unresolved, so there is no sticky value yet
+        # to fall back on: it must use tts.soniox.language, not the second
+        # sentence's later result.
+        socket = self.install(
+            [audio_frame(b"one", end=True), audio_frame(b"two", end=True)]
+        )
+        streamer = self.streamer(language="pl", language_detection=True)
+        list(streamer.stream(self.UNRESOLVED))
+        list(streamer.stream(self.ENGLISH))
+        configs = [frame for frame in self.frames(socket) if "api_key" in frame]
+        self.assertEqual([frame["language"] for frame in configs], ["pl", "en"])
+
+    def test_detect_languages_replaces_the_default_set_and_is_filtered(self):
+        section = {
+            "language": "en",
+            "language_detection": True,
+            "detect_languages": ["pl", "xx"],
+        }
+        self.assertEqual(self.frame_language(self.POLISH, **section), "pl")
+
+
 class RegionUrl(StreamCase):
     def url_for(self, region=None):
         section = {"region": region} if region is not None else {}
@@ -985,7 +1045,7 @@ class Contract(unittest.TestCase):
 
 # The reuse knob is the regression escape hatch, so the whole behaviour suite
 # runs a second time against the connection-per-call path underneath it.
-for _case in (ConfigFrame, RegionUrl, TextFrames, Audio, Errors, Cancellation):
+for _case in (ConfigFrame, RegionUrl, TextFrames, Audio, Errors, Cancellation, LanguageDetection):
     _name = f"{_case.__name__}PerCall"
     globals()[_name] = type(_name, (_case,), {"REUSE": False, "__module__": __name__})
 del _case, _name
