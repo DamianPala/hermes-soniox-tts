@@ -6,10 +6,18 @@ endpoint than the one-shot backend next door::
 
     wss://tts-rt.soniox.com/tts-websocket
 
-One connection per sentence: a config frame, the text frames, then base64
-``pcm_s16le`` chunks coming back until ``audio_end``. That client half is
-async while the Hermes contract is a plain sync iterator, so the socket runs
-on a daemon worker thread feeding a queue the generator drains.
+A config frame, the text frames, then base64 ``pcm_s16le`` chunks coming back
+until ``audio_end``. That client half is async while the Hermes contract is a
+plain sync iterator, so the socket runs on a daemon worker thread feeding a
+queue the generator drains.
+
+One streamer instance serves every sentence of a spoken reply, and opening a
+TLS+WebSocket connection per sentence costs ~0.6 s of dead air before the
+first chunk. So the default is one *persistent* connection per instance: a
+long-lived worker thread takes jobs off a queue and runs them, in submission
+order, over the same socket, each job re-sending its own config frame under a
+fresh ``stream_id``. ``tts.soniox.streaming_reuse_connection: false`` restores
+the connection-per-sentence path below it.
 
 Nothing here is on the ``synthesize`` path: ``websockets`` and every Hermes
 symbol are imported at call time, and ``register_streamer`` degrades to
@@ -21,11 +29,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import logging
 import queue
+import sys
 import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import Iterator
 from typing import Any
 
@@ -73,12 +85,37 @@ MESSAGE_TIMEOUT = 60.0
 RECV_TICK = 1.0
 WORKER_JOIN_TIMEOUT = 5.0
 
+# The shared connection has no owner to close it — StreamingTTSProvider has no
+# release hook and instances are simply dropped — so the worker retires itself
+# after this long without a job rather than leaking a thread for the process
+# lifetime. The next stream() starts a new one.
+IDLE_SHUTDOWN = 60.0
+# After a barge-in the server keeps sending until it sees the cancel; this is
+# how long the socket is given to come back clean before it is thrown away.
+CANCEL_DRAIN_TIMEOUT = 2.0
+# Late frames name a stream that is already finished. Remembering the last few
+# ids is enough to tell them from the current job's audio.
+STALE_STREAM_MEMORY = 32
+
+WORKER_THREAD_NAME = "soniox-tts-worker"
+STREAM_THREAD_NAME = "soniox-tts-stream"
+
+# ``tts.soniox.streaming_reuse_connection`` — the escape hatch for the shared
+# connection, one level below ``tts.soniox.streaming``.
+REUSE_KEY = "streaming_reuse_connection"
+
 # Mirrors ``_STREAM_SENTENCE_BYTE_CAP`` in tools.tts_streaming: one sentence of
 # PCM never approaches 16 MiB, so passing it means a runaway upstream.
 STREAM_BYTE_CAP = 16 * 1024 * 1024
 
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+# How a job stopped receiving, and therefore what happens to the socket.
+_STATUS_END = "end"  # the stream finished on its own (audio_end/terminated)
+_STATUS_CLOSED = "closed"  # the peer hung up
+_STATUS_STOPPED = "stopped"  # the consumer asked us to stop (barge-in)
+_STATUS_CAPPED = "capped"  # the byte cap tripped — runaway upstream
 
 
 def _text_value(*values: Any, default: str = "") -> str:
@@ -95,6 +132,15 @@ def _is_true(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     return value is not None and str(value).strip().lower() in _TRUE_VALUES
+
+
+def _enabled(value: Any) -> bool:
+    """A default-on switch: False only for an explicit off value."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in _FALSE_VALUES
 
 
 def _region(cfg: dict[str, Any]) -> str:
@@ -116,12 +162,7 @@ def _gate_open(cfg: dict[str, Any]) -> bool:
     Picking a streamer takes the per-sentence sync path out of play for this
     provider, so the way back has to be reachable from config alone.
     """
-    value = cfg.get("streaming")
-    if value is None:
-        return True
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() not in _FALSE_VALUES
+    return _enabled(cfg.get("streaming"))
 
 
 def _tts_section() -> dict[str, Any]:
@@ -133,6 +174,20 @@ def _tts_section() -> dict[str, Any]:
     except Exception:  # noqa: BLE001 — a broken config reads as "no config", never a crash
         return {}
     return section if isinstance(section, dict) else {}
+
+
+def _websockets_installed() -> bool:
+    """True when ``websockets`` could be imported, without importing it.
+
+    ``available()`` runs on every turn, so this stays a metadata lookup: the
+    real import belongs on the worker thread, off the conversational path.
+    """
+    if "websockets" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("websockets") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _api_key(cfg: dict[str, Any]) -> str:
@@ -167,7 +222,9 @@ def _config_message(cfg: dict[str, Any], api_key: str, stream_id: str) -> dict[s
     """Build the opening frame from ``tts.soniox.*``.
 
     The streaming dispatcher passes no per-call voice or model override, so
-    unlike the file backend there is nothing to reconcile here.
+    unlike the file backend there is nothing to reconcile here. Every job
+    sends one, shared connection or not: the ``stream_id`` it opens is what
+    the server's frames are addressed to.
     """
     message: dict[str, Any] = {
         "api_key": api_key,
@@ -209,6 +266,10 @@ def _decode_audio(value: Any) -> bytes:
         return b""
 
 
+def _is_error(envelope: dict[str, Any]) -> bool:
+    return envelope.get("error_code") is not None or bool(envelope.get("error_type"))
+
+
 def _server_error(envelope: dict[str, Any]) -> RuntimeError:
     """Turn an error frame into an actionable exception.
 
@@ -236,11 +297,54 @@ def _server_error(envelope: dict[str, Any]) -> RuntimeError:
     return RuntimeError(f"{summary} {hint}" if hint else summary)
 
 
+def _connection_error(exc: BaseException) -> bool:
+    """True for failures that mean "this socket is gone", not "this call failed"."""
+    if exc.__class__.__name__.startswith("ConnectionClosed"):
+        return True
+    return isinstance(exc, (OSError, asyncio.TimeoutError))
+
+
 class _End:
     """Queue sentinel: the worker is finished, carrying its failure if any."""
 
     def __init__(self, error: BaseException | None = None) -> None:
         self.error = error
+
+
+class _Job:
+    """One ``stream()`` call as the worker sees it."""
+
+    def __init__(self, url: str, messages: list[dict[str, Any]], stream_id: str) -> None:
+        self.url = url
+        self.messages = messages
+        self.stream_id = stream_id
+        self.chunks: queue.Queue = queue.Queue()
+        self.stop = threading.Event()
+        self.received = 0
+
+
+def _no_audio_error() -> RuntimeError:
+    return RuntimeError(
+        "Soniox streaming TTS returned no audio. Retry, and if it persists "
+        "check tts.soniox.voice and tts.soniox.model against the catalog "
+        "at https://console.soniox.com/."
+    )
+
+
+def _require_audio(job: _Job) -> None:
+    """A finished stream that produced nothing is a failure, not silence."""
+    if job.received == 0 and not job.stop.is_set():
+        raise _no_audio_error()
+
+
+def _retryable(inherited: bool, job: _Job) -> bool:
+    """True when this job may be replayed on a fresh connection.
+
+    Only a socket inherited from an earlier job can have been idle-killed
+    between calls, and replaying after audio has reached the speaker would
+    say the same words twice.
+    """
+    return inherited and job.received == 0 and not job.stop.is_set()
 
 
 async def _cancel(socket: Any, stream_id: str) -> None:
@@ -254,11 +358,28 @@ async def _cancel(socket: Any, stream_id: str) -> None:
         logger.debug("Soniox streaming TTS: cancel failed", exc_info=True)
 
 
-async def _receive(socket: Any, chunks: queue.Queue, stop: threading.Event) -> int:
-    """Drain audio frames into *chunks*; return the byte count that went in."""
-    total = 0
+async def _close(socket: Any) -> None:
+    """Hang up on a socket we are done with, whatever state it is in."""
+    try:
+        await asyncio.wait_for(socket.close(), timeout=RECV_TICK)
+    except Exception:  # nothing left to salvage
+        logger.debug("Soniox streaming TTS: close failed", exc_info=True)
+
+
+async def _send_frames(socket: Any, job: _Job) -> None:
+    """Open the job's stream: its config frame, then its text frames."""
+    for message in job.messages:
+        await socket.send(json.dumps(message))
+
+
+async def _drain(socket: Any, job: _Job, stale: Any = ()) -> tuple[int, str]:
+    """Feed *job* the audio addressed to it; return its bytes and why we stopped.
+
+    Frames naming a stream in *stale* are late arrivals from a job that is
+    already over — they are dropped rather than mixed into this one's audio.
+    """
     idle = 0.0
-    while not stop.is_set():
+    while not job.stop.is_set():
         try:
             message = await asyncio.wait_for(socket.recv(), timeout=RECV_TICK)
         except asyncio.TimeoutError:
@@ -273,75 +394,66 @@ async def _receive(socket: Any, chunks: queue.Queue, stop: threading.Event) -> i
             # The server hanging up is how a stream can end without a final
             # flag; anything else is a real transport failure.
             if exc.__class__.__name__.startswith("ConnectionClosed"):
-                break
+                return job.received, _STATUS_CLOSED
             raise
         idle = 0.0
         envelope = _envelope(message)
-        if envelope is None:
+        if envelope is None or envelope.get("stream_id") in stale:
             continue
-        if envelope.get("error_code") is not None or envelope.get("error_type"):
+        if _is_error(envelope):
             raise _server_error(envelope)
         audio = _decode_audio(envelope.get("audio"))
         if audio:
-            if total + len(audio) > STREAM_BYTE_CAP:
+            if job.received + len(audio) > STREAM_BYTE_CAP:
                 logger.warning(
                     "Soniox streaming TTS exceeded %d bytes for one sentence; truncating",
                     STREAM_BYTE_CAP,
                 )
-                return total
-            total += len(audio)
-            chunks.put(audio)
+                return job.received, _STATUS_CAPPED
+            job.received += len(audio)
+            job.chunks.put(audio)
         if envelope.get("audio_end") or envelope.get("terminated"):
-            break
-    if total == 0 and not stop.is_set():
-        raise RuntimeError(
-            "Soniox streaming TTS returned no audio. Retry, and if it persists "
-            "check tts.soniox.voice and tts.soniox.model against the catalog "
-            "at https://console.soniox.com/."
-        )
-    return total
+            return job.received, _STATUS_END
+    return job.received, _STATUS_STOPPED
 
 
-async def _pump(
-    url: str,
-    messages: list[dict[str, Any]],
-    stream_id: str,
-    chunks: queue.Queue,
-    stop: threading.Event,
-) -> None:
-    """Run one synthesis: connect, send every frame, stream the audio back."""
+async def _pump(job: _Job) -> None:
+    """Run one synthesis on a connection of its own (reuse switched off)."""
     import websockets
 
     # max_size bounds a single frame the way the byte cap bounds the call: a
     # 16 MiB frame is already a runaway.
     async with websockets.connect(
-        url, open_timeout=CONNECT_TIMEOUT, max_size=STREAM_BYTE_CAP
+        job.url, open_timeout=CONNECT_TIMEOUT, max_size=STREAM_BYTE_CAP
     ) as socket:
-        for message in messages:
-            await socket.send(json.dumps(message))
+        await _send_frames(socket, job)
         try:
-            total = await _receive(socket, chunks, stop)
+            total, status = await _drain(socket, job)
+            if status in (_STATUS_END, _STATUS_CLOSED):
+                _require_audio(job)
         finally:
-            if stop.is_set():
-                await _cancel(socket, stream_id)
-    logger.debug("Soniox streamed %d bytes of PCM (stream %s)", total, stream_id)
+            if job.stop.is_set():
+                await _cancel(socket, job.stream_id)
+    logger.debug("Soniox streamed %d bytes of PCM (stream %s)", total, job.stream_id)
 
 
-def _pump_thread(
-    url: str,
-    messages: list[dict[str, Any]],
-    stream_id: str,
-    chunks: queue.Queue,
-    stop: threading.Event,
-) -> None:
+def _pump_thread(job: _Job) -> None:
     """Own the asyncio loop, ending with exactly one sentinel in every path."""
     error: BaseException | None = None
     try:
-        asyncio.run(_pump(url, messages, stream_id, chunks, stop))
+        asyncio.run(_pump(job))
     except Exception as exc:  # noqa: BLE001 — re-raised on the consumer's thread
         error = exc
     finally:
-        chunks.put(_End(error))
+        job.chunks.put(_End(error))
+
+
+def _start_pump_thread(job: _Job) -> threading.Thread:
+    worker = threading.Thread(
+        target=_pump_thread, args=(job,), name=STREAM_THREAD_NAME, daemon=True
+    )
+    worker.start()
+    return worker
 
 
 class SonioxStreamer(_StreamingBase):
@@ -356,12 +468,24 @@ class SonioxStreamer(_StreamingBase):
         # Hermes base class is missing (standalone import, unit tests).
         self.tts_config = tts_config or {}
         self.section = section or {}
+        # Worker bookkeeping. The lock covers the three fields below plus the
+        # in-flight set; the socket and the stale ids belong to the worker
+        # thread alone and are never touched from outside it.
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._jobs: asyncio.Queue | None = None
+        self._worker: threading.Thread | None = None
+        self._inflight: set[_Job] = set()
+        self._socket: Any = None
+        self._stale: deque[str] = deque(maxlen=STALE_STREAM_MEMORY)
 
     @staticmethod
     def available() -> bool:
         # Called by the resolver on every turn, so it answers rather than
         # raises, whatever the config or the credential resolver do.
         try:
+            if not _websockets_installed():
+                return False
             cfg = _tts_section()
             return bool(_gate_open(cfg) and _api_key(cfg))
         except Exception:
@@ -369,44 +493,25 @@ class SonioxStreamer(_StreamingBase):
             return False
 
     def stream(self, text: str) -> Iterator[bytes]:
-        """Yield PCM chunks for *text* as they arrive, one connection per call."""
-        cfg = self.section
+        """Yield PCM chunks for *text* as they arrive."""
         if not (text or "").strip():
             return
-        url = REGION_WS_URLS.get(_region(cfg))
-        if url is None:
-            # Fail fast rather than stream from the default region — the whole
-            # point of the setting is residency.
-            raise ValueError(
-                f"Soniox streaming TTS: unknown tts.soniox.region "
-                f"{_text_value(cfg.get('region'))!r} "
-                f"(supported: {', '.join(sorted(REGION_WS_URLS))})"
-            )
-        api_key = _api_key(cfg)
-        if not api_key:
-            raise ValueError(
-                "Soniox streaming TTS: SONIOX_API_KEY is not set. Add "
-                "SONIOX_API_KEY=<key> to $HERMES_HOME/.env (get one at "
-                "https://console.soniox.com/), or set tts.soniox.api_key "
-                "in config.yaml."
-            )
-
+        cfg = self.section
+        url = _url_for(cfg)
+        api_key = _key_for(cfg)
         stream_id = uuid.uuid4().hex
         messages = [_config_message(cfg, api_key, stream_id)]
         messages.extend(_text_messages(text, stream_id))
+        job = _Job(url, messages, stream_id)
 
-        chunks: queue.Queue = queue.Queue()
-        stop = threading.Event()
-        worker = threading.Thread(
-            target=_pump_thread,
-            args=(url, messages, stream_id, chunks, stop),
-            name="soniox-tts-stream",
-            daemon=True,
-        )
-        worker.start()
+        worker: threading.Thread | None = None
+        if _enabled(cfg.get(REUSE_KEY)):
+            self._submit(job)
+        else:
+            worker = _start_pump_thread(job)
         try:
             while True:
-                item = chunks.get()
+                item = job.chunks.get()
                 if isinstance(item, _End):
                     if item.error is not None:
                         raise item.error
@@ -414,9 +519,232 @@ class SonioxStreamer(_StreamingBase):
                 yield item
         finally:
             # Covers the abandoned generator too: the worker notices the event
-            # within a tick, cancels the synthesis and exits on its own.
-            stop.set()
-            worker.join(timeout=WORKER_JOIN_TIMEOUT)
+            # within a tick and cancels the synthesis. The shared worker is
+            # left running for the next sentence; a per-call one is joined.
+            job.stop.set()
+            if worker is not None:
+                worker.join(timeout=WORKER_JOIN_TIMEOUT)
+
+    # -- persistent worker ------------------------------------------------
+
+    def _submit(self, job: _Job) -> None:
+        """Queue *job* for the persistent worker, starting one when needed."""
+        with self._lock:
+            for _ in range(2):
+                self._start_worker()
+                self._inflight.add(job)
+                try:
+                    self._loop.call_soon_threadsafe(self._jobs.put_nowait, job)
+                    return
+                except RuntimeError:
+                    # The loop shut down between the check and the post; drop
+                    # it and try once against a fresh worker.
+                    self._inflight.discard(job)
+                    self._forget(self._loop)
+        raise RuntimeError("Soniox streaming TTS: the connection worker would not start.")
+
+    def _start_worker(self) -> None:
+        """Spin up the loop thread. Caller holds the lock."""
+        if self._loop is not None:
+            return
+        loop = asyncio.new_event_loop()
+        jobs: asyncio.Queue = asyncio.Queue()
+        self._loop, self._jobs = loop, jobs
+        self._worker = threading.Thread(
+            target=self._work, args=(loop, jobs), name=WORKER_THREAD_NAME, daemon=True
+        )
+        self._worker.start()
+
+    def _forget(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        """Unregister *loop* so the next job starts a worker. Caller holds the lock."""
+        if loop is None or self._loop is loop:
+            self._loop = self._jobs = self._worker = None
+
+    def _work(self, loop: asyncio.AbstractEventLoop, jobs: asyncio.Queue) -> None:
+        """Own the persistent connection for as long as jobs keep coming."""
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._serve(jobs))
+        except BaseException:  # the sentinels below are the contract
+            logger.debug("Soniox streaming TTS: connection worker stopped", exc_info=True)
+        finally:
+            loop.close()
+            with self._lock:
+                stranded: set[_Job] = set()
+                # Only jobs handed to *this* worker: a submit that raced the
+                # crash may already have started its successor.
+                if self._loop is loop:
+                    self._forget(loop)
+                    stranded, self._inflight = self._inflight, set()
+            # Whatever the worker did not finish still owes its caller an end.
+            for job in stranded:
+                job.chunks.put(_End(RuntimeError(
+                    "Soniox streaming TTS: the connection worker stopped unexpectedly."
+                )))
+
+    async def _serve(self, jobs: asyncio.Queue) -> None:
+        """Run queued jobs one at a time; retire after an idle stretch."""
+        try:
+            while True:
+                try:
+                    job = await asyncio.wait_for(jobs.get(), timeout=IDLE_SHUTDOWN)
+                except asyncio.TimeoutError:
+                    if self._retire_if_idle():
+                        return
+                    continue
+                if job is None:  # explicit shutdown
+                    return
+                await self._run_job(job)
+        finally:
+            if self._socket is not None:
+                await _close(self._socket)
+                self._socket = None
+
+    def _retire_if_idle(self) -> bool:
+        """Give up the worker slot unless a job raced the idle timer in."""
+        with self._lock:
+            if self._inflight:
+                return False
+            self._forget(self._loop)
+            return True
+
+    async def _run_job(self, job: _Job) -> None:
+        """Serve one job, ending with exactly one sentinel in every path."""
+        error: BaseException | None = None
+        try:
+            await self._synthesize(job)
+        except Exception as exc:  # noqa: BLE001 — re-raised on the consumer's thread
+            error = exc
+        finally:
+            # From here on, frames naming this stream are late arrivals.
+            self._stale.append(job.stream_id)
+            job.chunks.put(_End(error))
+            with self._lock:
+                self._inflight.discard(job)
+        logger.debug(
+            "Soniox streamed %d bytes of PCM (stream %s)", job.received, job.stream_id
+        )
+
+    async def _synthesize(self, job: _Job) -> None:
+        """Run *job* on the shared socket, reconnecting once if it was stale."""
+        while True:
+            inherited = self._socket is not None
+            socket = self._socket if inherited else await self._open(job.url)
+            try:
+                alive = await self._serve_job(socket, job)
+            except Exception as exc:  # retried or re-raised below
+                await self._discard(socket)
+                if _connection_error(exc) and _retryable(inherited, job):
+                    continue
+                raise
+            if alive:
+                _require_audio(job)
+                return
+            await self._discard(socket)
+            if _retryable(inherited, job):
+                continue
+            _require_audio(job)
+            return
+
+    async def _serve_job(self, socket: Any, job: _Job) -> bool:
+        """Send the job's frames and stream its audio; True if the socket lives."""
+        await _send_frames(socket, job)
+        _, status = await _drain(socket, job, self._stale)
+        if status == _STATUS_END:
+            return True
+        if status == _STATUS_STOPPED:
+            return await self._settle(socket, job)
+        # Closed by the peer, or a runaway upstream: not worth keeping either way.
+        return False
+
+    async def _settle(self, socket: Any, job: _Job) -> bool:
+        """Cancel the current stream and wait for the server to confirm it.
+
+        The socket is shared, so a barge-in has to leave it clean for the next
+        sentence. False means it did not come back in time and has to go.
+        """
+        await _cancel(socket, job.stream_id)
+        deadline = time.monotonic() + CANCEL_DRAIN_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                message = await asyncio.wait_for(socket.recv(), timeout=RECV_TICK)
+            except asyncio.TimeoutError:
+                continue
+            except Exception:  # noqa: BLE001 — a dead socket is simply not clean
+                return False
+            envelope = _envelope(message)
+            if envelope is None or envelope.get("stream_id") in self._stale:
+                continue
+            if _is_error(envelope):
+                return False
+            if envelope.get("terminated") or envelope.get("audio_end"):
+                return True
+        logger.debug(
+            "Soniox streaming TTS: stream %s not confirmed cancelled in %.0fs",
+            job.stream_id,
+            CANCEL_DRAIN_TIMEOUT,
+        )
+        return False
+
+    async def _open(self, url: str) -> Any:
+        """Connect, and hold on to the socket for the jobs after this one."""
+        import websockets
+
+        # max_size bounds a single frame the way the byte cap bounds the call:
+        # a 16 MiB frame is already a runaway.
+        self._socket = await websockets.connect(
+            url, open_timeout=CONNECT_TIMEOUT, max_size=STREAM_BYTE_CAP
+        )
+        return self._socket
+
+    async def _discard(self, socket: Any) -> None:
+        """Drop *socket* so the next job opens a fresh one."""
+        if self._socket is socket:
+            self._socket = None
+        await _close(socket)
+
+    def _shutdown(self, timeout: float = WORKER_JOIN_TIMEOUT) -> None:
+        """Stop the persistent worker now instead of waiting out the idle timer.
+
+        Nothing in Hermes calls this — the contract has no release hook, which
+        is why the idle timer exists — but tests should not wait a minute.
+        """
+        with self._lock:
+            worker, loop, jobs = self._worker, self._loop, self._jobs
+        if loop is None:
+            return
+        try:
+            loop.call_soon_threadsafe(jobs.put_nowait, None)
+        except RuntimeError:
+            pass  # already gone
+        if worker is not None:
+            worker.join(timeout=timeout)
+
+
+def _url_for(cfg: dict[str, Any]) -> str:
+    """The endpoint for the configured region; unknown regions are fatal."""
+    url = REGION_WS_URLS.get(_region(cfg))
+    if url is None:
+        # Fail fast rather than stream from the default region — the whole
+        # point of the setting is residency.
+        raise ValueError(
+            f"Soniox streaming TTS: unknown tts.soniox.region "
+            f"{_text_value(cfg.get('region'))!r} "
+            f"(supported: {', '.join(sorted(REGION_WS_URLS))})"
+        )
+    return url
+
+
+def _key_for(cfg: dict[str, Any]) -> str:
+    api_key = _api_key(cfg)
+    if not api_key:
+        raise ValueError(
+            "Soniox streaming TTS: SONIOX_API_KEY is not set. Add "
+            "SONIOX_API_KEY=<key> to $HERMES_HOME/.env (get one at "
+            "https://console.soniox.com/), or set tts.soniox.api_key "
+            "in config.yaml."
+        )
+    return api_key
 
 
 def register_streamer() -> bool:

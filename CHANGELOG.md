@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.0 (2026-08-21)
+
+- Persistent WebSocket connection for streamed replies: by default, one
+  `SonioxStreamer` instance keeps a single connection open for a whole reply
+  instead of opening one per sentence. A long-lived worker thread runs jobs
+  sequentially over the same socket, each sentence re-sending its own config
+  frame under a fresh `stream_id`. On a real 4-sentence Polish reply, the
+  per-sentence connect overhead was pushing generation to ~88% of realtime
+  with audible gaps between sentences; removing it (~0.6 s saved per
+  sentence) brings generation back inside realtime.
+- Robustness: a connection idle-killed by the server between sentences is
+  reopened transparently, but only when the sentence that hit it produced no
+  audio yet, so nothing is ever spoken twice. A barge-in cancels only the
+  stream in flight and leaves the connection clean for the next sentence.
+  The worker retires itself after 60 s without a job rather than holding the
+  socket open for the process lifetime.
+- `tts.soniox.streaming_reuse_connection` (default `true`) gates connection
+  reuse; `false` restores the previous connection-per-sentence behavior. It
+  is a narrower escape hatch than `tts.soniox.streaming: false`, for when
+  streaming itself should stay on.
+- `available()` now also checks that the `websockets` package is importable
+  (via `find_spec`, without importing it), so a Hermes install missing it
+  falls back to per-sentence file synthesis instead of selecting the
+  streamer and failing at first synthesis. `websockets` is a standard Hermes
+  dependency, so this is defense in depth, not a fix for a known failure.
+- Test suite grew from 266 to 339 tests: 210 in `test_soniox_tts.py`
+  (unchanged), 129 in `test_soniox_streaming.py`. Still stdlib-only, no
+  network.
+
 ## 1.1.0 (2026-08-21)
 
 - Real-time streaming for conversational replies: `SonioxStreamer` registers

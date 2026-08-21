@@ -41,6 +41,11 @@ tts:
     # tool or voice bubbles, which need a complete file. Default: true
     # streaming: false
 
+    # Keep one WebSocket connection open for a whole reply instead of one per
+    # sentence. Off is the narrower escape hatch: use it to rule out connection
+    # reuse while leaving streaming itself on. Default: true
+    # streaming_reuse_connection: false
+
     # Split one-shot text over 700 characters into sub-chunks synthesized
     # concurrently, joined locally. Off reverts to one request per call.
     # Default: true

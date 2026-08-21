@@ -5,6 +5,9 @@ Hermes streaming contract is stubbed whenever no checkout is reachable. Any
 Python >= 3.10 will do::
 
     python test_soniox_streaming.py
+
+The behaviour suite runs twice: once over the shared connection (the default)
+and once over the connection-per-call path the reuse knob falls back to.
 """
 
 import asyncio
@@ -14,6 +17,7 @@ import json
 import os
 import sys
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -131,6 +135,7 @@ _CONFIG = "tools.tts_tool._load_tts_config"
 _RESOLVER = "tools.tool_backend_helpers.resolve_provider_secret"
 KEY = "sx-test-key"
 TEXT = "Hello there."
+WAIT_TIMEOUT = 5.0
 
 
 def audio_frame(data, *, end=False, stream_id="fake-stream"):
@@ -155,15 +160,28 @@ class _FakeSocket:
     * ``str`` — returned from ``recv``
     * ``Exception`` — raised from ``recv``
     * ``threading.Event`` — ``recv`` waits for it before moving on
+
+    ``cancelled`` is set the moment a cancel frame goes out, so a script can
+    park until the barge-in it is meant to answer.
     """
 
     def __init__(self, script):
         self.script = list(script)
         self.sent = []
         self.closed = False
+        self.cancelled = threading.Event()
+        self.send_error = None  # set to make every further send fail
 
     async def send(self, message):
+        if self.send_error is not None:
+            raise self.send_error
         self.sent.append(message)
+        try:
+            frame = json.loads(message)
+        except ValueError:
+            return
+        if isinstance(frame, dict) and frame.get("cancel"):
+            self.cancelled.set()
 
     async def recv(self):
         while self.script and isinstance(self.script[0], threading.Event):
@@ -177,10 +195,21 @@ class _FakeSocket:
             raise item
         return item
 
+    async def close(self):
+        self.closed = True
+
 
 class _FakeConnect:
+    """Stands in for ``websockets.connect``: awaitable and a context manager."""
+
     def __init__(self, socket):
         self._socket = socket
+
+    def __await__(self):
+        async def _connected():
+            return self._socket
+
+        return _connected().__await__()
 
     async def __aenter__(self):
         return self._socket
@@ -191,10 +220,17 @@ class _FakeConnect:
 
 
 class StreamCase(unittest.TestCase):
-    """Base for tests that drive ``SonioxStreamer.stream``."""
+    """Base for tests that drive ``SonioxStreamer.stream``.
+
+    ``REUSE`` picks the path under test; the per-call subclasses at the bottom
+    of the file flip it.
+    """
+
+    REUSE = True
 
     def setUp(self):
         self.connects = []
+        self.sockets = []
         previous = sys.modules.get("websockets")
         self.addCleanup(self._restore, previous)
 
@@ -205,30 +241,62 @@ class StreamCase(unittest.TestCase):
         else:
             sys.modules["websockets"] = previous
 
-    def install(self, script):
-        """Put a fake `websockets` in place; return the socket it hands out."""
-        socket = _FakeSocket(script)
+    def install(self, *scripts):
+        """Put a fake `websockets` in place; return the first socket it hands out.
+
+        Each script backs one connection, in order. An ``Exception`` in place
+        of a script makes that connection attempt fail. The last entry serves
+        every further attempt.
+        """
+        self.sockets = [
+            entry if isinstance(entry, Exception) else _FakeSocket(entry)
+            for entry in scripts
+        ]
         module = types.ModuleType("websockets")
 
         def connect(url, **kwargs):
             self.connects.append((url, kwargs))
-            return _FakeConnect(socket)
+            entry = self.sockets[min(len(self.connects) - 1, len(self.sockets) - 1)]
+            if isinstance(entry, Exception):
+                raise entry
+            return _FakeConnect(entry)
 
         module.connect = connect
         sys.modules["websockets"] = module
-        return socket
+        return self.sockets[0]
 
     def streamer(self, **section):
         section.setdefault("api_key", KEY)
-        return sx.SonioxStreamer({"soniox": section}, section)
+        section.setdefault(sx.REUSE_KEY, self.REUSE)
+        instance = sx.SonioxStreamer({"soniox": section}, section)
+        self.addCleanup(self._retire, instance)
+        return instance
+
+    def _retire(self, instance):
+        """Stop the shared worker instead of waiting out its idle timer."""
+        instance._shutdown(timeout=WAIT_TIMEOUT)
+        self.assertIsNone(instance._worker)
 
     def run_stream(self, script, text=TEXT, **section):
         socket = self.install(script)
         return list(self.streamer(**section).stream(text)), socket
 
+    def wait_until(self, predicate, timeout=WAIT_TIMEOUT):
+        """Poll *predicate* — the worker outlives stream() on the shared path."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.005)
+        self.fail("the worker never reached the expected state")
+
     @staticmethod
     def frames(socket):
         return [json.loads(frame) for frame in socket.sent]
+
+    @staticmethod
+    def cancels(socket):
+        return [json.loads(frame) for frame in socket.sent if json.loads(frame).get("cancel")]
 
 
 class ConfigFrame(StreamCase):
@@ -376,7 +444,9 @@ class Audio(StreamCase):
             self.assertEqual(list(generator), [b"second"])
         finally:
             generator.close()
-        self.assertTrue(socket.closed)
+        # A per-call connection is torn down with the call; a shared one is
+        # kept open for the next sentence, which is the whole point.
+        self.assertEqual(socket.closed, not self.REUSE)
 
     def test_terminated_ends_the_stream(self):
         chunks, _ = self.run_stream([
@@ -469,14 +539,16 @@ class Errors(StreamCase):
 class Cancellation(StreamCase):
     def test_abandoned_generator_cancels_and_stops_the_worker(self):
         socket = self.install([audio_frame(b"one"), threading.Event()])
-        with mock.patch.object(sx, "RECV_TICK", 0.05):
+        with mock.patch.object(sx, "RECV_TICK", 0.05), \
+                mock.patch.object(sx, "CANCEL_DRAIN_TIMEOUT", 0.2):
             generator = self.streamer().stream(TEXT)
             self.assertEqual(next(generator), b"one")
             generator.close()
-        cancels = [frame for frame in self.frames(socket) if frame.get("cancel")]
-        self.assertEqual(len(cancels), 1)
-        self.assertEqual(cancels[0]["stream_id"], self.frames(socket)[0]["stream_id"])
-        self.assertTrue(socket.closed)
+            # The shared worker cancels on its own thread and only hangs up
+            # because this script never confirms the cancel.
+            self.wait_until(lambda: socket.closed)
+        self.assertEqual(len(self.cancels(socket)), 1)
+        self.assertEqual(self.cancels(socket)[0]["stream_id"], self.frames(socket)[0]["stream_id"])
 
     def test_no_worker_thread_survives_the_call(self):
         self.run_stream([audio_frame(b"one", end=True)])
@@ -484,9 +556,305 @@ class Cancellation(StreamCase):
         self.assertNotIn("soniox-tts-stream", names)
 
 
+class SharedConnection(StreamCase):
+    """The default path: one socket serving every sentence of a reply."""
+
+    def test_two_calls_share_one_connection(self):
+        socket = self.install([audio_frame(b"one", end=True), audio_frame(b"two", end=True)])
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 1)
+        self.assertFalse(socket.closed)
+        self.assertEqual(
+            [frame.get("text") for frame in self.frames(socket)],
+            [None, "First.", None, "Second."],
+        )
+
+    def test_every_call_opens_its_own_stream(self):
+        socket = self.install([audio_frame(b"one", end=True), audio_frame(b"two", end=True)])
+        streamer = self.streamer()
+        list(streamer.stream("First."))
+        list(streamer.stream("Second."))
+        configs = [frame for frame in self.frames(socket) if "api_key" in frame]
+        self.assertEqual(len(configs), 2)
+        self.assertNotEqual(configs[0]["stream_id"], configs[1]["stream_id"])
+        self.assertTrue(all(frame["api_key"] == KEY for frame in configs))
+
+    def test_each_call_gets_only_its_own_audio(self):
+        self.install([
+            audio_frame(b"one"), audio_frame(b"two", end=True),
+            audio_frame(b"three", end=True),
+        ])
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one", b"two"])
+        self.assertEqual(list(streamer.stream("Second.")), [b"three"])
+
+    def test_late_frames_from_a_finished_stream_are_ignored(self):
+        socket = self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        stale_id = self.frames(socket)[0]["stream_id"]
+        socket.script.extend([
+            audio_frame(b"late", stream_id=stale_id),
+            audio_frame(b"two", end=True),
+        ])
+        self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 1)
+
+    def test_a_late_error_from_a_finished_stream_is_ignored(self):
+        socket = self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer()
+        list(streamer.stream("First."))
+        stale_id = self.frames(socket)[0]["stream_id"]
+        socket.script.extend([
+            error_frame(error_type="internal_error", stream_id=stale_id),
+            audio_frame(b"two", end=True),
+        ])
+        self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+
+    def test_concurrent_calls_are_served_one_at_a_time(self):
+        """Not a supported pattern — but it must queue, not deadlock."""
+        self.install([audio_frame(b"one", end=True), audio_frame(b"two", end=True)])
+        streamer = self.streamer()
+        collected = []
+        lock = threading.Lock()
+
+        def speak(text):
+            audio = b"".join(streamer.stream(text))
+            with lock:
+                collected.append(audio)
+
+        threads = [threading.Thread(target=speak, args=(text,))
+                   for text in ("First.", "Second.")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=WAIT_TIMEOUT)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sorted(collected), [b"one", b"two"])
+        self.assertEqual(len(self.connects), 1)
+
+
+class Reconnect(StreamCase):
+    """An idle-killed socket is the normal case between two sentences."""
+
+    def test_a_dead_socket_is_replaced_transparently(self):
+        first = self.install(
+            [audio_frame(b"one", end=True)],  # then exhausted: the peer hung up
+            [audio_frame(b"two", end=True)],
+        )
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 2)
+        self.assertTrue(first.closed)
+
+    def test_a_socket_that_fails_on_send_is_replaced(self):
+        first = self.install(
+            [audio_frame(b"one", end=True)], [audio_frame(b"two", end=True)]
+        )
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        # How an idle-killed connection usually announces itself: the next
+        # frame out is the one that fails.
+        first.send_error = ConnectionClosedOK("idle timeout")
+        self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 2)
+
+    def test_a_failed_reconnect_raises(self):
+        self.install([audio_frame(b"one", end=True)], OSError("no route to host"))
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        with self.assertRaises(OSError):
+            list(streamer.stream("Second."))
+
+    def test_only_one_reconnect_is_attempted(self):
+        self.install([audio_frame(b"one", end=True)], [], [audio_frame(b"two", end=True)])
+        streamer = self.streamer()
+        list(streamer.stream("First."))
+        with self.assertRaises(RuntimeError):
+            list(streamer.stream("Second."))
+        self.assertEqual(len(self.connects), 2)
+
+    def test_a_transport_error_after_audio_is_not_retried(self):
+        socket = self.install(
+            [audio_frame(b"one", end=True), audio_frame(b"two"), OSError("connection reset")],
+            [audio_frame(b"three", end=True)],
+        )
+        streamer = self.streamer()
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        heard = []
+        with self.assertRaises(OSError):
+            for chunk in streamer.stream("Second."):
+                heard.append(chunk)
+        self.assertEqual(heard, [b"two"])  # no silent replay of what was spoken
+        self.assertEqual(len(self.connects), 1)
+        self.assertTrue(socket.closed)
+        self.assertEqual(list(streamer.stream("Third.")), [b"three"])
+        self.assertEqual(len(self.connects), 2)
+
+    def test_a_server_error_is_not_retried(self):
+        self.install(
+            [audio_frame(b"one", end=True), error_frame(error_code=429, error_type="limit_exceeded")],
+            [audio_frame(b"two", end=True)],
+        )
+        streamer = self.streamer()
+        list(streamer.stream("First."))
+        with self.assertRaises(RuntimeError) as caught:
+            list(streamer.stream("Second."))
+        self.assertIn("Rate limited", str(caught.exception))
+        self.assertEqual(len(self.connects), 1)
+
+
+class SharedCancellation(StreamCase):
+    """Barge-in has to leave the shared socket usable for the next sentence."""
+
+    def test_a_confirmed_cancel_keeps_the_connection(self):
+        socket = self.install([audio_frame(b"one")])
+        socket.script.append(socket.cancelled)  # parks until the barge-in
+        socket.script.append(json.dumps({"terminated": True}))
+        socket.script.append(audio_frame(b"two", end=True))
+        streamer = self.streamer()
+        with mock.patch.object(sx, "RECV_TICK", 0.05):
+            generator = streamer.stream("First.")
+            self.assertEqual(next(generator), b"one")
+            generator.close()
+            self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 1)
+        self.assertFalse(socket.closed)
+
+    def test_the_cancel_names_only_the_stream_being_dropped(self):
+        socket = self.install([audio_frame(b"one")])
+        socket.script.append(socket.cancelled)
+        socket.script.append(json.dumps({"terminated": True}))
+        socket.script.append(audio_frame(b"two", end=True))
+        streamer = self.streamer()
+        with mock.patch.object(sx, "RECV_TICK", 0.05):
+            generator = streamer.stream("First.")
+            next(generator)
+            generator.close()
+            list(streamer.stream("Second."))
+        first_id = self.frames(socket)[0]["stream_id"]
+        cancels = self.cancels(socket)
+        self.assertEqual([frame["stream_id"] for frame in cancels], [first_id])
+
+    def test_an_unconfirmed_cancel_costs_the_connection(self):
+        socket = self.install([audio_frame(b"one"), threading.Event()],
+                              [audio_frame(b"two", end=True)])
+        streamer = self.streamer()
+        with mock.patch.object(sx, "RECV_TICK", 0.05), \
+                mock.patch.object(sx, "CANCEL_DRAIN_TIMEOUT", 0.2):
+            generator = streamer.stream("First.")
+            self.assertEqual(next(generator), b"one")
+            generator.close()
+            self.wait_until(lambda: socket.closed)
+            self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 2)
+
+    def test_a_generator_dropped_before_its_first_chunk_never_connects(self):
+        self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer()
+        streamer.stream(TEXT).close()  # nothing was ever pulled
+        self.assertEqual(self.connects, [])
+        self.assertIsNone(streamer._worker)
+
+
+class WorkerLifecycle(StreamCase):
+    def test_the_worker_is_a_daemon_thread(self):
+        self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer()
+        list(streamer.stream(TEXT))
+        self.assertIsNotNone(streamer._worker)
+        self.assertTrue(streamer._worker.daemon)
+        self.assertEqual(streamer._worker.name, sx.WORKER_THREAD_NAME)
+
+    def test_the_worker_retires_after_an_idle_stretch(self):
+        socket = self.install([audio_frame(b"one", end=True)], [audio_frame(b"two", end=True)])
+        streamer = self.streamer()
+        with mock.patch.object(sx, "IDLE_SHUTDOWN", 0.05):
+            self.assertEqual(list(streamer.stream("First.")), [b"one"])
+            self.wait_until(lambda: streamer._worker is None)
+            self.assertTrue(socket.closed)
+            # The next sentence starts a new worker and a new connection.
+            self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        self.assertEqual(len(self.connects), 2)
+        self.assertIsNotNone(streamer._worker)
+
+    def test_shutdown_leaves_no_thread_behind(self):
+        self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer()
+        list(streamer.stream(TEXT))
+        streamer._shutdown(timeout=WAIT_TIMEOUT)
+        self.assertIsNone(streamer._worker)
+        self.assertNotIn(sx.WORKER_THREAD_NAME, [t.name for t in threading.enumerate()])
+
+    def test_shutdown_without_a_worker_is_a_no_op(self):
+        self.install([audio_frame(b"one", end=True)])
+        self.streamer()._shutdown(timeout=WAIT_TIMEOUT)
+
+    def test_a_crashed_worker_never_leaves_a_caller_waiting(self):
+        self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer()
+
+        async def explode(job):
+            raise KeyboardInterrupt("worker died")
+
+        with mock.patch.object(streamer, "_run_job", explode):
+            with self.assertRaises(RuntimeError) as caught:
+                list(streamer.stream("First."))
+        self.assertIn("stopped unexpectedly", str(caught.exception))
+        self.assertIsNone(streamer._worker)
+        self.assertEqual(list(streamer.stream("Second.")), [b"one"])
+
+
+class ReuseKnob(StreamCase):
+    def two_sentences(self):
+        """Two sentences down one socket, or one each — whichever the knob picks."""
+        self.install(
+            [audio_frame(b"one", end=True), audio_frame(b"two", end=True)],
+            [audio_frame(b"two", end=True)],
+        )
+
+    def calls(self, value):
+        """Run two sentences with the knob at *value*; return the connect count."""
+        self.two_sentences()
+        streamer = self.streamer(**{sx.REUSE_KEY: value})
+        self.assertEqual(list(streamer.stream("First.")), [b"one"])
+        self.assertEqual(list(streamer.stream("Second.")), [b"two"])
+        return len(self.connects)
+
+    def test_default_is_one_shared_connection(self):
+        self.two_sentences()
+        streamer = sx.SonioxStreamer({}, {"api_key": KEY})
+        self.addCleanup(self._retire, streamer)
+        list(streamer.stream("First."))
+        list(streamer.stream("Second."))
+        self.assertEqual(len(self.connects), 1)
+
+    def test_off_values_restore_a_connection_per_call(self):
+        for value in (False, "false", "no", "off", "0", "OFF"):
+            with self.subTest(value=value):
+                self.connects = []
+                self.assertEqual(self.calls(value), 2)
+
+    def test_on_values_share_the_connection(self):
+        for value in (True, "true", "yes", "on", "1"):
+            with self.subTest(value=value):
+                self.connects = []
+                self.assertEqual(self.calls(value), 1)
+
+    def test_the_off_path_starts_no_shared_worker(self):
+        self.install([audio_frame(b"one", end=True)])
+        streamer = self.streamer(**{sx.REUSE_KEY: False})
+        list(streamer.stream(TEXT))
+        self.assertIsNone(streamer._worker)
+
+
 class Available(unittest.TestCase):
-    def check(self, section, *, secret=""):
-        with mock.patch(_CONFIG, return_value={"soniox": section}), \
+    def check(self, section, *, secret="", installed=True):
+        with mock.patch.object(sx, "_websockets_installed", return_value=installed), \
+                mock.patch(_CONFIG, return_value={"soniox": section}), \
                 mock.patch(_RESOLVER, return_value=secret):
             return sx.SonioxStreamer.available()
 
@@ -512,6 +880,14 @@ class Available(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(self.check({"api_key": KEY, "streaming": value}))
 
+    def test_missing_websockets_package_wins_over_a_working_key(self):
+        self.assertFalse(self.check({"api_key": KEY}, installed=False))
+
+    def test_the_package_check_runs_before_the_config_is_read(self):
+        with mock.patch.object(sx, "_websockets_installed", return_value=False), \
+                mock.patch(_CONFIG, side_effect=AssertionError("must not be read")):
+            self.assertFalse(sx.SonioxStreamer.available())
+
     def test_missing_section_is_not_fatal(self):
         with mock.patch(_CONFIG, return_value={}), mock.patch(_RESOLVER, return_value=""):
             self.assertFalse(sx.SonioxStreamer.available())
@@ -524,6 +900,47 @@ class Available(unittest.TestCase):
         with mock.patch(_CONFIG, return_value={"soniox": {}}), \
                 mock.patch(_RESOLVER, side_effect=RuntimeError("boom")):
             self.assertFalse(sx.SonioxStreamer.available())
+
+    def test_a_broken_package_probe_never_raises(self):
+        with mock.patch.object(sx, "_websockets_installed", side_effect=RuntimeError("boom")):
+            self.assertFalse(sx.SonioxStreamer.available())
+
+
+class WebsocketsProbe(unittest.TestCase):
+    """``available()`` runs every turn, so the probe never imports anything."""
+
+    def forget(self):
+        self.enterContext(mock.patch.dict(sys.modules))
+        sys.modules.pop("websockets", None)
+
+    def enterContext(self, manager):  # Python 3.10 has no TestCase.enterContext
+        value = manager.__enter__()
+        self.addCleanup(manager.__exit__, None, None, None)
+        return value
+
+    def test_a_spec_means_present(self):
+        self.forget()
+        with mock.patch.object(sx.importlib.util, "find_spec", return_value=object()):
+            self.assertTrue(sx._websockets_installed())
+
+    def test_no_spec_means_missing(self):
+        self.forget()
+        with mock.patch.object(sx.importlib.util, "find_spec", return_value=None):
+            self.assertFalse(sx._websockets_installed())
+
+    def test_an_already_imported_module_counts(self):
+        with mock.patch.dict(sys.modules, {"websockets": types.ModuleType("websockets")}):
+            self.assertTrue(sx._websockets_installed())
+
+    def test_a_broken_lookup_reads_as_missing(self):
+        self.forget()
+        with mock.patch.object(sx.importlib.util, "find_spec", side_effect=ValueError("no spec")):
+            self.assertFalse(sx._websockets_installed())
+
+    def test_the_probe_does_not_import_the_package(self):
+        self.forget()
+        sx._websockets_installed()
+        self.assertNotIn("websockets", sys.modules)
 
 
 class Registration(unittest.TestCase):
@@ -564,6 +981,14 @@ class Contract(unittest.TestCase):
         streamer = sx.SonioxStreamer(None, None)
         self.assertEqual(streamer.section, {})
         self.assertEqual(streamer.tts_config, {})
+
+
+# The reuse knob is the regression escape hatch, so the whole behaviour suite
+# runs a second time against the connection-per-call path underneath it.
+for _case in (ConfigFrame, RegionUrl, TextFrames, Audio, Errors, Cancellation):
+    _name = f"{_case.__name__}PerCall"
+    globals()[_name] = type(_name, (_case,), {"REUSE": False, "__module__": __name__})
+del _case, _name
 
 
 if __name__ == "__main__":

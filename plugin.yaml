@@ -1,5 +1,5 @@
 name: soniox-tts
-version: 1.1.0
+version: 1.2.0
 kind: backend
 # The runtime loader understands manifest v2, but `hermes plugins install`
 # hard-rejects anything above its own _SUPPORTED_MANIFEST_VERSION = 1, so
