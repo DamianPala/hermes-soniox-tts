@@ -26,6 +26,7 @@ jobs:
       # modules and skips the handful of Hermes-specific assertions.
       - run: pip install requests
       - run: python test_soniox_tts.py
+      - run: python test_soniox_streaming.py
 
   lint:
     runs-on: ubuntu-latest

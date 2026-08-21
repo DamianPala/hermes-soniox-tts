@@ -8,12 +8,17 @@ virtualenv additionally runs the Hermes-specific checks::
 """
 
 import importlib.util
+import io
 import os
 import shutil
+import struct
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -476,14 +481,15 @@ class SynthesizeBase(unittest.TestCase):
         self.output = directory / "speech.mp3"
         self.provider = sx.SonioxTTSProvider()
 
-    def synthesize(self, responses, *, cfg=None, key="test-key", session=None, **kwargs):
+    def synthesize(self, responses, *, cfg=None, key="test-key", session=None,
+                   text="hello there", **kwargs):
         session = session or _FakeSession(responses)
         with mock.patch.object(sx.requests, "Session", return_value=session), \
                 mock.patch.object(sx, "_tts_section", return_value=cfg or {}), \
                 mock.patch.object(sx.time, "sleep") as sleep, \
                 mock.patch(_RESOLVER, return_value=key):
             try:
-                result = self.provider.synthesize("hello there", str(self.output), **kwargs)
+                result = self.provider.synthesize(text, str(self.output), **kwargs)
             finally:
                 self.sleeps = [call.args[0] for call in sleep.call_args_list]
         return result, session
@@ -749,6 +755,508 @@ class SynthesizeRetries(SynthesizeBase):
         session = _FakeSession([_FakeResponse(JSON_BODY)])
         self.failure([], session=session)
         self.assertEqual(len(session.calls), 1)
+
+
+SENTENCES = [
+    f"This is sentence number {n} in a rather long passage of narrated text."
+    for n in range(1, 31)
+]
+LONG_TEXT = " ".join(SENTENCES)
+
+
+def wav_body(pcm, *, extra=b"", data_size=None, riff_size=None, rate=24000):
+    """Build a WAV body, with hooks for the malformed variants under test."""
+    fmt = b"fmt " + (16).to_bytes(4, "little") + struct.pack(
+        "<HHIIHH", 1, 1, rate, rate * 2, 2, 16
+    )
+    declared = len(pcm) if data_size is None else data_size
+    body = b"WAVE" + fmt + extra + b"data" + declared.to_bytes(4, "little") + pcm
+    size = len(body) if riff_size is None else riff_size
+    return b"RIFF" + size.to_bytes(4, "little") + body
+
+
+def pcm_for(index, frames=4):
+    """Samples that identify their sub-chunk, so assembly order is visible."""
+    return bytes([index, 0]) * frames
+
+
+def read_wav(data):
+    """Parse a WAV independently of the plugin: (params tuple, samples)."""
+    with wave.open(io.BytesIO(data), "rb") as handle:
+        return (
+            (handle.getnchannels(), handle.getsampwidth(), handle.getframerate()),
+            handle.readframes(handle.getnframes()),
+        )
+
+
+class _ChunkSession(_FakeSession):
+    """Fake session scripted by sub-chunk text, so completion order is free.
+
+    A per-text list is consumed until one response is left, which then repeats:
+    ``[500, wav]`` scripts a retry, ``wav`` scripts a chunk that always works.
+    """
+
+    def __init__(self, by_text, *, delays=None):
+        super().__init__([])
+        self._by_text = {
+            text: list(value) if isinstance(value, list) else [value]
+            for text, value in by_text.items()
+        }
+        self._delays = delays or {}
+        self._lock = threading.Lock()
+
+    def _next(self, method, url, kwargs):
+        text = kwargs["json"]["text"]
+        with self._lock:
+            self.calls.append((method, url, kwargs))
+            queue = self._by_text.get(text)
+            if not queue:
+                raise AssertionError(f"unscripted sub-chunk {text!r}")
+            response = queue.pop(0) if len(queue) > 1 else queue[0]
+        delay = self._delays.get(text)
+        if delay:
+            time.sleep(delay)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def payloads(self):
+        return [kwargs["json"] for _, _, kwargs in self.calls]
+
+
+class SplitText(unittest.TestCase):
+    """Sentence-boundary splitting, the input to every parallel synthesis."""
+
+    def test_short_text_is_one_piece(self):
+        self.assertEqual(sx._split_text("Hello there. How are you?"),
+                         ["Hello there. How are you?"])
+
+    def test_empty_text_has_no_pieces(self):
+        self.assertEqual(sx._split_text(""), [])
+        self.assertEqual(sx._split_text("   \n  "), [])
+
+    def test_groups_sentences_near_the_target(self):
+        chunks = sx._split_text(LONG_TEXT)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks[:-1]:
+            self.assertGreater(len(chunk), sx.PARALLEL_CHUNK_CHARS / 2)
+            self.assertLessEqual(len(chunk), sx.PARALLEL_CHUNK_CHARS)
+
+    def test_keeps_the_text_intact(self):
+        self.assertEqual(" ".join(sx._split_text(LONG_TEXT)), LONG_TEXT)
+
+    def test_splits_on_every_sentence_ender(self):
+        text = "One. " + "Two! " + "Three? " + "Four."
+        self.assertEqual(sx._sentence_units(text), ["One.", "Two!", "Three?", "Four."])
+
+    def test_splits_on_a_blank_line(self):
+        self.assertEqual(sx._sentence_units("A heading\n\nA body"), ["A heading", "A body"])
+
+    def test_a_decimal_point_is_not_a_boundary(self):
+        self.assertEqual(sx._sentence_units("It costs 3.50 today"), ["It costs 3.50 today"])
+
+    def test_closing_quote_stays_with_its_sentence(self):
+        self.assertEqual(sx._sentence_units('He said "go." Then left.'),
+                         ['He said "go."', "Then left."])
+
+    def test_a_long_sentence_is_kept_whole(self):
+        sentence = "word " * 200 + "end."
+        self.assertEqual(sx._split_text(sentence), [sentence.strip()])
+
+    def test_a_run_past_the_limit_is_hard_split(self):
+        run = "word " * 1200  # 6000 chars, no sentence end anywhere
+        chunks = sx._split_text(run)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(" ".join(chunks), run.strip())
+
+    def test_every_chunk_stays_inside_the_api_limit(self):
+        for text in (LONG_TEXT, "word " * 1200, "x" * 9000, "Hi. " * 3000):
+            with self.subTest(text=text[:20]):
+                chunks = sx._split_text(text)
+                self.assertTrue(all(len(chunk) <= sx.MAX_CHUNK_CHARS for chunk in chunks))
+
+    def test_hard_split_prefers_whitespace(self):
+        pieces = sx._hard_split("aaa bbb ccc ddd", 8)
+        self.assertEqual(pieces, ["aaa bbb", "ccc ddd"])
+
+    def test_hard_split_cuts_an_unbroken_token(self):
+        pieces = sx._hard_split("x" * 25, 10)
+        self.assertEqual(pieces, ["x" * 10, "x" * 10, "x" * 5])
+
+    def test_hard_split_leaves_a_short_run_alone(self):
+        self.assertEqual(sx._hard_split("short", 10), ["short"])
+
+
+class ParallelGate(unittest.TestCase):
+    """`_parallel_chunks` decides between one request and many."""
+
+    def test_long_text_is_split_by_default(self):
+        self.assertGreater(len(sx._parallel_chunks(LONG_TEXT, {})), 1)
+
+    def test_knob_off_keeps_one_request(self):
+        for value in (False, "no", "0", "false", "off"):
+            with self.subTest(value=value):
+                cfg = {"parallel_synthesis": value}
+                self.assertEqual(sx._parallel_chunks(LONG_TEXT, cfg), [])
+
+    def test_knob_on_is_explicitly_accepted(self):
+        cfg = {"parallel_synthesis": "yes"}
+        self.assertGreater(len(sx._parallel_chunks(LONG_TEXT, cfg)), 1)
+
+    def test_text_below_the_threshold_keeps_one_request(self):
+        text = "Short. " * 10
+        self.assertLessEqual(len(text), sx.PARALLEL_THRESHOLD)
+        self.assertEqual(sx._parallel_chunks(text, {}), [])
+
+    def test_threshold_is_exclusive(self):
+        text = "a" * sx.PARALLEL_THRESHOLD
+        self.assertEqual(sx._parallel_chunks(text, {}), [])
+
+    def test_a_single_sub_chunk_keeps_one_request(self):
+        # Past the threshold but one unbroken sentence, so nothing to overlap.
+        text = "word " * 180 + "end."
+        self.assertGreater(len(text), sx.PARALLEL_THRESHOLD)
+        self.assertEqual(len(sx._split_text(text)), 1)
+        self.assertEqual(sx._parallel_chunks(text, {}), [])
+
+
+class WavParsing(unittest.TestCase):
+    """RIFF walking, truncation detection, and the joined container."""
+
+    def test_reads_a_plain_body(self):
+        self.assertEqual(sx._wav_pcm(wav_body(pcm_for(7))), pcm_for(7))
+
+    def test_walks_past_a_chunk_before_data(self):
+        extra = b"LIST" + (10).to_bytes(4, "little") + b"INFOabcdef"
+        self.assertEqual(sx._wav_pcm(wav_body(pcm_for(7), extra=extra)), pcm_for(7))
+
+    def test_walks_past_an_odd_sized_chunk(self):
+        extra = b"fact" + (5).to_bytes(4, "little") + b"abcde\x00"
+        self.assertEqual(sx._wav_pcm(wav_body(pcm_for(7), extra=extra)), pcm_for(7))
+
+    def test_ignores_trailing_bytes_after_data(self):
+        body = wav_body(pcm_for(7)) + b"LIST" + (4).to_bytes(4, "little") + b"junk"
+        self.assertEqual(sx._wav_pcm(body), pcm_for(7))
+
+    def test_rejects_a_truncated_data_chunk(self):
+        body = wav_body(pcm_for(1), data_size=999)
+        with self.assertRaises(ValueError) as caught:
+            sx._wav_pcm(body)
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_rejects_a_body_shorter_than_the_riff_header_declares(self):
+        body = wav_body(pcm_for(1), riff_size=9999)
+        with self.assertRaises(ValueError) as caught:
+            sx._wav_pcm(body)
+        self.assertIn("truncated", str(caught.exception))
+
+    def test_rejects_a_body_without_a_data_chunk(self):
+        fmt = b"fmt " + (16).to_bytes(4, "little") + b"\x00" * 16
+        body = b"WAVE" + fmt
+        with self.assertRaises(ValueError) as caught:
+            sx._wav_pcm(b"RIFF" + len(body).to_bytes(4, "little") + body)
+        self.assertIn("no data chunk", str(caught.exception))
+
+    def test_rejects_a_non_riff_body(self):
+        with self.assertRaises(ValueError):
+            sx._wav_pcm(MP3)
+
+    def test_rejects_a_riff_that_is_not_wave(self):
+        body = b"AVI " + b"\x00" * 8
+        with self.assertRaises(ValueError):
+            sx._wav_pcm(b"RIFF" + len(body).to_bytes(4, "little") + body)
+
+    def test_joined_container_carries_the_samples_and_sizes(self):
+        samples = pcm_for(1) + pcm_for(2)
+        joined = sx._wav_bytes(samples)
+        self.assertEqual(read_wav(joined), ((1, 2, sx.PARALLEL_SAMPLE_RATE), samples))
+        self.assertEqual(
+            int.from_bytes(joined[4:8], "little"), len(joined) - 8
+        )
+        self.assertEqual(sx._wav_pcm(joined), samples)
+
+
+class ParallelBase(SynthesizeBase):
+    """Long-text synthesis against a per-sub-chunk scripted session."""
+
+    def setUp(self):
+        super().setUp()
+        self.chunks = sx._split_text(LONG_TEXT)
+        self.assertGreater(len(self.chunks), 2)
+        self.expected_pcm = b"".join(pcm_for(i) for i in range(1, len(self.chunks) + 1))
+
+    @staticmethod
+    def _scripted(value):
+        """Accept raw audio, a response, an exception, or a list of those."""
+        if isinstance(value, list):
+            return [ParallelBase._scripted(item) for item in value]
+        return _FakeResponse(value) if isinstance(value, bytes) else value
+
+    def bodies(self, overrides=None):
+        scripted = {
+            chunk: _FakeResponse(wav_body(pcm_for(index)))
+            for index, chunk in enumerate(self.chunks, start=1)
+        }
+        for index, value in (overrides or {}).items():
+            scripted[self.chunks[index - 1]] = self._scripted(value)
+        return scripted
+
+    def run_parallel(self, *, overrides=None, delays=None, ffmpeg=None, cfg=None, **kwargs):
+        """Synthesize LONG_TEXT; ffmpeg is absent unless a test asks for it."""
+        session = _ChunkSession(self.bodies(overrides), delays=delays)
+        with mock.patch.object(sx.shutil, "which", return_value=ffmpeg):
+            result, _ = self.synthesize(
+                [], text=LONG_TEXT, session=session, cfg=cfg, **kwargs
+            )
+        return result, session
+
+    def failure_parallel(self, **kwargs):
+        with self.assertRaises(ValueError) as caught:
+            self.run_parallel(**kwargs)
+        return str(caught.exception)
+
+
+class SynthesizeParallel(ParallelBase):
+    """One request per sub-chunk, joined back into a single file."""
+
+    def test_one_request_per_sub_chunk(self):
+        _, session = self.run_parallel()
+        self.assertEqual(len(session.calls), len(self.chunks))
+
+    def test_every_sub_chunk_text_is_sent_once(self):
+        _, session = self.run_parallel()
+        self.assertEqual(
+            sorted(payload["text"] for payload in session.payloads()),
+            sorted(self.chunks),
+        )
+
+    def test_sub_chunks_are_requested_as_24k_wav(self):
+        _, session = self.run_parallel()
+        for payload in session.payloads():
+            self.assertEqual(payload["audio_format"], "wav")
+            self.assertEqual(payload["sample_rate"], sx.PARALLEL_SAMPLE_RATE)
+
+    def test_requested_format_does_not_reach_the_api(self):
+        _, session = self.run_parallel(format="mp3")
+        self.assertEqual({p["audio_format"] for p in session.payloads()}, {"wav"})
+
+    def test_voice_and_model_come_from_config(self):
+        _, session = self.run_parallel(cfg={"voice": "Maya", "model": "tts-rt-v3"})
+        for payload in session.payloads():
+            self.assertEqual((payload["voice"], payload["model"]), ("Maya", "tts-rt-v3"))
+
+    def test_posts_to_the_synthesis_endpoint(self):
+        _, session = self.run_parallel(cfg={"region": "eu"})
+        for method, url, _ in session.calls:
+            self.assertEqual((method, url), ("POST", "https://tts-rt.eu.soniox.com/tts"))
+
+    def test_assembly_follows_chunk_order(self):
+        result, _ = self.run_parallel()
+        self.assertEqual(read_wav(Path(result).read_bytes())[1], self.expected_pcm)
+
+    def test_assembly_order_survives_out_of_order_completion(self):
+        # The first sub-chunk answers last; the joined audio must not care.
+        delays = {chunk: 0.05 - 0.01 * index
+                  for index, chunk in enumerate(self.chunks[:4])}
+        result, _ = self.run_parallel(delays=delays)
+        self.assertEqual(read_wav(Path(result).read_bytes())[1], self.expected_pcm)
+
+    def test_joined_wav_declares_its_real_sizes(self):
+        result, _ = self.run_parallel()
+        data = Path(result).read_bytes()
+        self.assertEqual(int.from_bytes(data[4:8], "little"), len(data) - 8)
+        self.assertEqual(read_wav(data)[0], (1, 2, sx.PARALLEL_SAMPLE_RATE))
+
+    def test_worker_count_leaves_headroom(self):
+        real = sx.ThreadPoolExecutor
+        seen = []
+
+        def spy(max_workers=None):
+            seen.append(max_workers)
+            return real(max_workers=max_workers)
+
+        with mock.patch.object(sx, "ThreadPoolExecutor", spy):
+            self.run_parallel()
+        self.assertEqual(seen, [min(sx.PARALLEL_MAX_WORKERS, len(self.chunks))])
+
+    def test_session_is_closed(self):
+        _, session = self.run_parallel()
+        self.assertTrue(session.closed)
+
+    def test_timeout_is_applied_per_sub_chunk(self):
+        _, session = self.run_parallel(cfg={"timeout": 45})
+        for _, _, kwargs in session.calls:
+            self.assertEqual(kwargs["timeout"], (sx.CONNECT_TIMEOUT, 45.0))
+
+    def test_the_knob_falls_back_to_the_single_request_path(self):
+        session = _FakeSession([_FakeResponse(MP3)])
+        result, _ = self.synthesize(
+            [], text=LONG_TEXT, session=session, cfg={"parallel_synthesis": False}
+        )
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(session.calls[0][2]["json"]["text"], LONG_TEXT)
+        self.assertEqual(session.calls[0][2]["json"]["audio_format"], "mp3")
+        self.assertEqual(Path(result).read_bytes(), MP3)
+
+    def test_short_text_still_takes_the_single_request_path(self):
+        _, session = self.synthesize([_FakeResponse(MP3)])
+        self.assertEqual(len(session.calls), 1)
+        self.assertNotIn("sample_rate", session.calls[0][2]["json"])
+
+
+class ParallelFailures(ParallelBase):
+    """A failed sub-chunk fails the whole synthesis, and says which one."""
+
+    def test_a_fatal_status_names_the_sub_chunk(self):
+        message = self.failure_parallel(
+            overrides={2: _FakeResponse(b"", status_code=400, payload={"error_message": "no"})}
+        )
+        self.assertIn(f"sub-chunk 2/{len(self.chunks)}", message)
+        self.assertIn("HTTP 400", message)
+
+    def test_a_sub_chunk_is_retried_before_it_fails(self):
+        overrides = {2: [_FakeResponse(b"", status_code=500), wav_body(pcm_for(2))]}
+        result, session = self.run_parallel(overrides=overrides)
+        texts = [payload["text"] for payload in session.payloads()]
+        self.assertEqual(texts.count(self.chunks[1]), 2)
+        self.assertEqual(read_wav(Path(result).read_bytes())[1], self.expected_pcm)
+
+    def test_a_sub_chunk_gives_up_after_the_usual_attempts(self):
+        message = self.failure_parallel(
+            overrides={1: _FakeResponse(b"", status_code=503)}
+        )
+        self.assertIn("sub-chunk 1/", message)
+        self.assertIn("HTTP 503", message)
+
+    def test_a_connection_error_names_the_sub_chunk(self):
+        message = self.failure_parallel(
+            overrides={3: sx.requests.ConnectionError("reset")}
+        )
+        self.assertIn("sub-chunk 3/", message)
+        self.assertIn("reset", message)
+
+    def test_a_non_wav_sub_chunk_is_rejected(self):
+        message = self.failure_parallel(overrides={2: _FakeResponse(MP3)})
+        self.assertIn("sub-chunk 2/", message)
+        self.assertIn("not wav audio", message)
+
+    def test_an_empty_sub_chunk_body_is_rejected(self):
+        message = self.failure_parallel(overrides={1: _FakeResponse(b"")})
+        self.assertIn("sub-chunk 1/", message)
+        self.assertIn("empty response body", message)
+
+    def test_a_truncated_sub_chunk_is_rejected(self):
+        truncated = _FakeResponse(wav_body(pcm_for(2), data_size=4096))
+        message = self.failure_parallel(overrides={2: truncated})
+        self.assertIn("sub-chunk 2/", message)
+        self.assertIn("truncated", message)
+
+    def test_nothing_is_written_when_a_sub_chunk_fails(self):
+        self.failure_parallel(overrides={2: _FakeResponse(b"")})
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.output.with_suffix(".wav").exists())
+
+    def test_no_temp_files_are_left_behind(self):
+        self.failure_parallel(overrides={2: _FakeResponse(b"")})
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+
+class ParallelDelivery(ParallelBase):
+    """Joined WAV -> the requested container, or an honest .wav."""
+
+    def ffmpeg_run(self, returncode=0):
+        """Stand in for subprocess.run, keeping what ffmpeg was fed."""
+        seen = {}
+
+        def run(argv, **kwargs):
+            seen["argv"] = argv
+            seen["kwargs"] = kwargs
+            seen["input"] = Path(argv[argv.index("-i") + 1]).read_bytes()
+            return subprocess_result(returncode)
+
+        return run, seen
+
+    def test_requested_wav_lands_at_the_output_path(self):
+        self.output = self.output.with_suffix(".wav")
+        result, _ = self.run_parallel(format="wav")
+        self.assertEqual(result, str(self.output))
+        self.assertEqual(read_wav(self.output.read_bytes())[1], self.expected_pcm)
+
+    def test_mp3_is_transcoded_with_ffmpeg(self):
+        run, seen = self.ffmpeg_run()
+        with mock.patch.object(sx.subprocess, "run", run):
+            result, _ = self.run_parallel(format="mp3", ffmpeg="/usr/bin/ffmpeg")
+        argv = seen["argv"]
+        self.assertEqual(result, str(self.output))
+        self.assertEqual(argv[0], "ffmpeg")
+        self.assertIn("-y", argv)
+        self.assertEqual(argv[-5:], ["-c:a", "libmp3lame", "-b:a", "128k", str(self.output)])
+        self.assertEqual(read_wav(seen["input"])[1], self.expected_pcm)
+        self.assertEqual(seen["kwargs"]["timeout"], sx.TRANSCODE_TIMEOUT)
+
+    def test_ogg_is_transcoded_to_mono_opus(self):
+        run, seen = self.ffmpeg_run()
+        self.output = self.output.with_suffix(".ogg")
+        with mock.patch.object(sx.subprocess, "run", run):
+            result, _ = self.run_parallel(format="ogg", ffmpeg="/usr/bin/ffmpeg")
+        self.assertEqual(result, str(self.output))
+        self.assertEqual(
+            seen["argv"][-7:],
+            ["-c:a", "libopus", "-b:a", "64k", "-ac", "1", str(self.output)],
+        )
+
+    def test_flac_is_transcoded(self):
+        run, seen = self.ffmpeg_run()
+        self.output = self.output.with_suffix(".flac")
+        with mock.patch.object(sx.subprocess, "run", run):
+            self.run_parallel(format="flac", ffmpeg="/usr/bin/ffmpeg")
+        self.assertEqual(seen["argv"][-3:], ["-c:a", "flac", str(self.output)])
+
+    def test_the_joined_temp_file_is_cleaned_up(self):
+        run, seen = self.ffmpeg_run()
+        with mock.patch.object(sx.subprocess, "run", run):
+            self.run_parallel(format="mp3", ffmpeg="/usr/bin/ffmpeg")
+        source = Path(seen["argv"][seen["argv"].index("-i") + 1])
+        self.assertFalse(source.exists())
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_without_ffmpeg_the_wav_is_kept_and_renamed(self):
+        result, _ = self.run_parallel(format="mp3", ffmpeg=None)
+        self.assertEqual(result, str(self.output.with_suffix(".wav")))
+        self.assertEqual(read_wav(Path(result).read_bytes())[1], self.expected_pcm)
+        self.assertFalse(self.output.exists())
+
+    def test_a_failed_transcode_falls_back_to_the_wav(self):
+        run, _ = self.ffmpeg_run(returncode=1)
+        with mock.patch.object(sx.subprocess, "run", run):
+            result, _ = self.run_parallel(format="mp3", ffmpeg="/usr/bin/ffmpeg")
+        self.assertEqual(result, str(self.output.with_suffix(".wav")))
+        self.assertEqual(read_wav(Path(result).read_bytes())[1], self.expected_pcm)
+
+    def test_a_crashing_ffmpeg_falls_back_to_the_wav(self):
+        def boom(argv, **kwargs):
+            raise OSError("ffmpeg vanished")
+
+        with mock.patch.object(sx.subprocess, "run", boom):
+            result, _ = self.run_parallel(format="mp3", ffmpeg="/usr/bin/ffmpeg")
+        self.assertEqual(result, str(self.output.with_suffix(".wav")))
+
+    def test_a_timed_out_ffmpeg_falls_back_to_the_wav(self):
+        def slow(argv, **kwargs):
+            raise sx.subprocess.TimeoutExpired(argv, sx.TRANSCODE_TIMEOUT)
+
+        with mock.patch.object(sx.subprocess, "run", slow):
+            result, _ = self.run_parallel(format="mp3", ffmpeg="/usr/bin/ffmpeg")
+        self.assertEqual(result, str(self.output.with_suffix(".wav")))
+
+    def test_the_fallback_leaves_no_temp_files(self):
+        result, _ = self.run_parallel(format="mp3", ffmpeg=None)
+        self.assertEqual([path.name for path in self.output.parent.iterdir()],
+                         [Path(result).name])
+
+
+def subprocess_result(returncode, stderr=b""):
+    return types.SimpleNamespace(returncode=returncode, stdout=b"", stderr=stderr)
 
 
 CATALOG = {

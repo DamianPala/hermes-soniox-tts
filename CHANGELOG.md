@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.1.0 (2026-08-21)
+
+- Real-time streaming for conversational replies: `SonioxStreamer` registers
+  into Hermes' streaming-TTS registry (`tools.tts_streaming`) whenever
+  `tts.provider: soniox`, so CLI voice chat, the web UI and the desktop
+  gateway get chunked PCM over Soniox's real-time WebSocket API
+  (`wss://tts-rt.soniox.com/tts-websocket`, `eu`/`jp` variants follow
+  `tts.soniox.region`) instead of waiting on a finished file. Reads the same
+  `tts.soniox.*` settings and `SONIOX_API_KEY` as the file backend.
+- `tts.soniox.streaming` (default `true`) gates the streamer; `false` falls
+  back to Hermes' per-sentence synthesis pipeline. On a Hermes version
+  without `tools.tts_streaming`, registration silently degrades and the file
+  backend is unaffected. Does not touch one-shot surfaces (`text_to_speech`,
+  voice bubbles).
+- Parallel synthesis for long one-shot texts: past 700 characters in a
+  single `synthesize()` call, the text is split on sentence boundaries into
+  roughly 500-character sub-chunks, up to 4 fetched concurrently as 24 kHz
+  mono WAV, joined gaplessly, and converted once at the end to the requested
+  format via `ffmpeg`.
+- Sub-chunks are fetched as WAV specifically to add truncation detection:
+  RIFF sizes are compared against the response body, catching generation
+  failures Soniox otherwise reports only in HTTP trailers that `requests`
+  cannot see.
+- Without a usable `ffmpeg`, the joined audio is written out as an honest
+  `.wav` next to the requested path instead of a mislabeled file.
+- `tts.soniox.parallel_synthesis` (default `true`) gates the split; `false`
+  reverts to one request per call.
+- Test suite grew from 147 to 266 tests: 210 in `test_soniox_tts.py`, 56 new
+  in `test_soniox_streaming.py`. Still stdlib-only, no network.
+
 ## 1.0.0 (2026-08-20)
 
 First release.

@@ -5,8 +5,9 @@
 Selected as `tts.provider`, it handles everything Hermes speaks: the `text_to_speech` tool, spoken replies in CLI voice chat, and the voice bubbles delivered on Telegram, WhatsApp, Signal, Matrix and Feishu.
 
 - 60+ languages from every voice, so the voice choice and the language choice are independent
-- One HTTP request per synthesis: no job to create, poll or clean up
-- No extra dependencies: only `requests`, which Hermes already ships
+- No job to create, poll or clean up: one-shot synthesis is a request that answers with the audio (or several concurrent ones for long text, see [Low latency](#low-latency))
+- Chunked real-time streaming for conversational replies, so speech starts well under a second after a sentence is ready
+- No extra dependencies for one-shot synthesis: only `requests`, which Hermes already ships
 
 ## Install
 
@@ -63,6 +64,8 @@ All keys live under `tts.soniox` in `$HERMES_HOME/config.yaml`:
 | `region` | `us` | `us`, `eu` or `jp` — must match your Soniox console project's region, keys are region-bound |
 | `speed` | | Speech rate, pinned to the 0.7-1.3 Soniox accepts. Unset means the field is not sent |
 | `reduce_silence` | `false` | Trim long pauses out of the generated audio |
+| `streaming` | `true` | Stream conversational replies over the real-time WebSocket instead of the file pipeline. `false` falls back to per-sentence synthesis |
+| `parallel_synthesis` | `true` | Split one-shot text over 700 characters into concurrent sub-requests. `false` reverts to one request per call |
 | `timeout` | `120` | Seconds to wait for the audio. Clamped to 30-600; connect timeout is a fixed 10 |
 | `max_text_length` | `4000` | Read by Hermes, not by this plugin: characters per request before it splits the text. Lower it if long replies hit the 2-minute output cap |
 | `api_key` | | Overrides `SONIOX_API_KEY` |
@@ -92,10 +95,18 @@ Every Soniox voice speaks every supported language, so `voice` picks a timbre an
 
 Inline audio tags such as `[excited]` or `[whispering]` are part of the text Soniox reads, so they work through this plugin without anything to configure. There is no SSML support.
 
+## Low latency
+
+Two independent optimizations, each with its own escape hatch.
+
+**Streaming, for conversational replies.** When `tts.provider: soniox`, the plugin also registers `SonioxStreamer` into Hermes' streaming-TTS registry (`tools.tts_streaming`). That covers CLI voice chat, the web UI voice and the desktop gateway: chunked PCM comes back over Soniox's real-time WebSocket API (`wss://tts-rt.soniox.com/tts-websocket`, `eu`/`jp` variants follow `tts.soniox.region`) as each sentence is ready, so speech starts well under a second instead of after a whole file is generated. It reads the same `tts.soniox.*` settings and the same `SONIOX_API_KEY` as the file backend. It does not touch one-shot surfaces: the `text_to_speech` tool and the Telegram/WhatsApp/Signal/Matrix/Feishu voice bubbles need a complete file by design and are unaffected. Set `tts.soniox.streaming: false` to turn it off; Hermes then falls back to its per-sentence synthesis pipeline, still conversational, just with the latency of the file backend per sentence. On a Hermes version without `tools.tts_streaming`, registration silently degrades and the file backend is unaffected.
+
+**Parallel synthesis, for long one-shot texts.** The Soniox synthesis endpoint only answers once generation is complete, so a long reply used to mean tens of seconds of waiting on one request. Past 700 characters in a single `synthesize()` call, the plugin now splits the text on sentence boundaries into roughly 500-character sub-chunks, fetches up to 4 of them concurrently as 24 kHz mono WAV, joins the PCM gaplessly and converts once at the end to the requested format via `ffmpeg`. This applies to every one-shot surface, the `text_to_speech` tool and the voice bubbles alike, and wall-clock time roughly divides by the number of concurrent chunks. Fetching sub-chunks as WAV also lets the plugin catch truncated generations: RIFF sizes are compared against the response body, which surfaces failures Soniox otherwise reports only in HTTP trailers that `requests` cannot see. Without a usable `ffmpeg` on the machine, the joined audio is written out as an honest `.wav` next to the requested path; Hermes uses the path this plugin returns, and voice-bubble conversion happens downstream anyway. Set `tts.soniox.parallel_synthesis: false` to revert to one request per call.
+
 ## Limits and privacy
 
-- The text leaves your machine, to the Soniox endpoint in your configured region. Nothing is cached locally; every synthesis is a fresh request.
-- Soniox caps each response at 2 minutes of generated audio. Hermes splits long text into chunks of `max_text_length` characters (4000 by default) before calling the plugin, which keeps normal replies well under it. Lower `tts.soniox.max_text_length` if you hit it.
+- The text leaves your machine, to the Soniox endpoint in your configured region. Nothing is cached locally; every synthesis is a fresh request, or several concurrent ones when parallel synthesis splits a long text.
+- Soniox caps each response at 2 minutes of generated audio. Hermes splits long text into chunks of `max_text_length` characters (4000 by default) before calling the plugin, which keeps normal replies well under it; past 700 characters, parallel synthesis further splits each of those chunks client-side into sub-requests short enough to stay well clear of the cap. Lower `tts.soniox.max_text_length` if you still hit it.
 - Roughly $0.70 per hour of generated speech, so a typical spoken reply is a fraction of a cent.
 - A 429, a 5xx or a dropped connection is retried twice (three attempts total, 1s then 2s apart). A 4xx fails immediately.
 
@@ -103,9 +114,10 @@ Inline audio tags such as `[excited]` or `[whispering]` are part of the text Son
 
 ```bash
 python test_soniox_tts.py
+python test_soniox_streaming.py
 ```
 
-147 tests, no network: the config helpers run directly, and the HTTP flow runs against a scripted fake session. Without Hermes on the path, stub modules are installed and the Hermes-specific checks skip, so `pip install requests` is enough for CI.
+266 tests total (210 in `test_soniox_tts.py`, 56 in `test_soniox_streaming.py`), no network: the config helpers run directly, and the HTTP and WebSocket flows run against scripted fakes. Without Hermes on the path, stub modules are installed and the Hermes-specific checks skip, so `pip install requests` is enough for CI.
 
 ## Troubleshooting
 
@@ -116,6 +128,8 @@ python test_soniox_tts.py
 | `Soniox TTS: SONIOX_API_KEY is not set` | The key never reached `$HERMES_HOME/.env`, and `tts.soniox.api_key` is unset |
 | `Soniox TTS returned N bytes that are not mp3 audio` | The generation failed after the audio stream started. Soniox reports those errors in HTTP trailers, which this client cannot read, so they arrive as a truncated 200. Retry; if it persists, lower `tts.soniox.max_text_length` |
 | `Soniox TTS failed (HTTP 413)` | The chunk asked for more than 2 minutes of audio. Lower `tts.soniox.max_text_length` |
+| Voice chat replies stutter, drop or error out only in conversation, not through `text_to_speech` | Problem in the real-time streaming path. Set `tts.soniox.streaming: false` to fall back to the per-sentence file pipeline while you investigate |
+| Spoken replies come back as `.wav` instead of the configured format | No usable `ffmpeg` on the machine to convert the joined audio from parallel synthesis. Install `ffmpeg`, or set `tts.soniox.parallel_synthesis: false` if you'd rather keep the original format at the cost of latency on long texts |
 
 ## License
 

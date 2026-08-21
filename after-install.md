@@ -34,7 +34,8 @@ Already running the `soniox-stt` plugin? It reads the same
 
 From then on every reply Hermes speaks goes through Soniox: the
 `text_to_speech` tool, CLI voice chat, and voice bubbles on Telegram,
-WhatsApp, Signal and Matrix.
+WhatsApp, Signal and Matrix. Voice chat replies stream in real time out of
+the box (`tts.soniox.streaming: false` turns that off).
 
 No restart needed in most cases, since the TTS dispatcher refreshes plugin
 discovery when it meets an unknown provider name. Restart Hermes if the first

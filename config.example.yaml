@@ -35,6 +35,17 @@ tts:
     # Trim long pauses out of the generated audio. Default: false
     # reduce_silence: true
 
+    # Stream PCM over Soniox's real-time WebSocket for conversational replies
+    # (CLI voice chat, web UI, desktop gateway). Off falls back to Hermes'
+    # per-sentence synthesis pipeline. Does not affect the text_to_speech
+    # tool or voice bubbles, which need a complete file. Default: true
+    # streaming: false
+
+    # Split one-shot text over 700 characters into sub-chunks synthesized
+    # concurrently, joined locally. Off reverts to one request per call.
+    # Default: true
+    # parallel_synthesis: false
+
     # Seconds to wait for the audio. Clamped to 30-600; the connect timeout
     # is a fixed 10s. Hermes puts no timeout of its own around a plugin.
     # Default: 120

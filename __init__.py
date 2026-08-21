@@ -5,6 +5,11 @@ One request per synthesis::
     POST {tts_host}/tts  ->  raw audio bytes
 
 There is no job to create, poll or delete: the response body *is* the audio.
+The endpoint only answers once generation is complete, so long passages spend
+tens of seconds on a single response; past ``PARALLEL_THRESHOLD`` characters
+the text is split on sentence boundaries, synthesized concurrently as WAV and
+joined locally (see ``_synthesize_parallel``).
+
 Per-provider config lives under ``tts.soniox`` in ``config.yaml``; the API key
 is ``SONIOX_API_KEY``, shared with the Soniox STT plugin and resolved through
 the standard Hermes credential path (see README).
@@ -12,8 +17,15 @@ the standard Hermes credential path (see README).
 
 from __future__ import annotations
 
+import io
 import logging
+import re
+import shutil
+import subprocess
+import tempfile
 import time
+import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +83,35 @@ FORMAT_MAP = {
     "ogg": "opus",
 }
 DEFAULT_FORMAT = "mp3"
+
+# -- parallel synthesis ----------------------------------------------------
+# Below this many characters one request is already fast enough that splitting
+# only adds joins and per-request latency.
+PARALLEL_THRESHOLD = 700
+# Target size of a sub-chunk. Small enough to keep every request short, large
+# enough that sentences still land together and prosody survives.
+PARALLEL_CHUNK_CHARS = 500
+# Hermes hands this plugin at most 4000 characters per call; a sub-chunk must
+# stay under that even when the text has no sentence boundaries at all.
+MAX_CHUNK_CHARS = 4000
+# Soniox allows about five concurrent synthesis requests per key; leave room
+# for whatever else the same key is doing.
+PARALLEL_MAX_WORKERS = 4
+# Sub-chunks are fetched as WAV: RIFF carries its own sizes, so a body cut
+# short by a trailer-reported failure is detectable, which mp3 does not allow.
+PARALLEL_AUDIO_FORMAT = "wav"
+PARALLEL_SAMPLE_RATE = 24000
+PARALLEL_SAMPLE_WIDTH = 2
+PARALLEL_CHANNELS = 1
+
+# Joined WAV -> requested container. Keyed by Soniox `audio_format` values,
+# which is what `_audio_format()` returns.
+FFMPEG_CODECS = {
+    "mp3": ("-c:a", "libmp3lame", "-b:a", "128k"),
+    "opus": ("-c:a", "libopus", "-b:a", "64k", "-ac", "1"),
+    "flac": ("-c:a", "flac"),
+}
+TRANSCODE_TIMEOUT = 120
 
 # Used when the live catalog is unreachable, so the picker still shows
 # something selectable. The configured default comes first.
@@ -170,6 +211,170 @@ def _looks_like_audio(audio: bytes, audio_format: str) -> bool:
     return audio[:3] == b"ID3" or (
         len(audio) >= 2 and audio[0] == 0xFF and audio[1] & 0xE0 == 0xE0
     )
+
+
+# A sentence end (.!? plus whitespace) or a blank line. Both are places where
+# a speaker would pause anyway, so a cut there is inaudible after joining.
+_BOUNDARY = re.compile(r"(?<=[.!?])[\"')\]]*\s+|\n[ \t]*\n\s*")
+
+
+def _sentence_units(text: str) -> list[str]:
+    """Split *text* at sentence ends and blank lines, dropping the separators."""
+    units = []
+    start = 0
+    for match in _BOUNDARY.finditer(text):
+        unit = text[start:match.end()].strip()
+        if unit:
+            units.append(unit)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        units.append(tail)
+    return units
+
+
+def _hard_split(unit: str, limit: int) -> list[str]:
+    """Cut a run with no usable boundary into <= *limit* pieces, on whitespace."""
+    pieces = []
+    while len(unit) > limit:
+        window = unit[:limit]
+        cut = max(window.rfind(" "), window.rfind("\n"), window.rfind("\t"))
+        if cut <= 0:
+            cut = limit  # one unbroken token longer than the limit
+        pieces.append(unit[:cut].strip())
+        unit = unit[cut:].strip()
+    if unit:
+        pieces.append(unit)
+    return [piece for piece in pieces if piece]
+
+
+def _split_text(
+    text: str,
+    target: int = PARALLEL_CHUNK_CHARS,
+    limit: int = MAX_CHUNK_CHARS,
+) -> list[str]:
+    """Group *text* into sub-chunks of roughly *target* characters.
+
+    Sentences are kept whole even when one alone overshoots the target: a cut
+    inside a sentence is audible after joining, an overshoot is not. Only a
+    unit past *limit* (a wall of text with no sentence end in it) is cut by
+    force, which is also what keeps every chunk inside the API's per-request
+    text budget.
+    """
+    chunks: list[str] = []
+    current = ""
+    for unit in _sentence_units(text):
+        for piece in (_hard_split(unit, target) if len(unit) > limit else [unit]):
+            if current and len(current) + 1 + len(piece) > target:
+                chunks.append(current)
+                current = ""
+            current = f"{current} {piece}" if current else piece
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _parallel_chunks(text: str, cfg: dict[str, Any]) -> list[str]:
+    """Return the sub-chunks worth fetching concurrently, or [] for one request."""
+    if not is_truthy_value(cfg.get("parallel_synthesis"), True):
+        return []
+    if len(text) <= PARALLEL_THRESHOLD:
+        return []
+    chunks = _split_text(text)
+    return chunks if len(chunks) >= 2 else []
+
+
+def _wav_pcm(audio: bytes) -> bytes:
+    """Return the samples of a RIFF/WAVE body, rejecting a truncated one.
+
+    The header is walked rather than assumed to be 44 bytes: an encoder is
+    free to put ``LIST``/``fact`` chunks before ``data``. Comparing the
+    declared sizes against the body is also the only way to catch a
+    generation that failed mid-stream, since Soniox reports that in an HTTP
+    trailer this client never sees.
+    """
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        raise ValueError(f"{len(audio)} bytes are not a RIFF/WAVE body")
+    declared = int.from_bytes(audio[4:8], "little") + 8
+    if len(audio) < declared:
+        raise ValueError(
+            f"wav body is truncated: the RIFF header declares {declared} "
+            f"bytes, the response carries {len(audio)}"
+        )
+    offset = 12
+    while offset + 8 <= len(audio):
+        chunk_id = audio[offset:offset + 4]
+        size = int.from_bytes(audio[offset + 4:offset + 8], "little")
+        body = offset + 8
+        if chunk_id == b"data":
+            if body + size > len(audio):
+                raise ValueError(
+                    f"wav body is truncated: the data chunk declares {size} "
+                    f"bytes, the response carries {len(audio) - body}"
+                )
+            return audio[body:body + size]
+        offset = body + size + (size % 2)  # RIFF chunks are word-aligned
+    raise ValueError("wav body has no data chunk")
+
+
+def _wav_bytes(pcm: bytes) -> bytes:
+    """Wrap joined samples in a WAV container with correct RIFF sizes."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as out:
+        out.setnchannels(PARALLEL_CHANNELS)
+        out.setsampwidth(PARALLEL_SAMPLE_WIDTH)
+        out.setframerate(PARALLEL_SAMPLE_RATE)
+        out.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def _transcode(source: str, output_path: str, audio_format: str) -> bool:
+    """Run ffmpeg from the joined WAV into the requested container."""
+    codec = FFMPEG_CODECS.get(audio_format)
+    if not codec or not shutil.which("ffmpeg"):
+        return False
+    argv = ["ffmpeg", "-y", "-loglevel", "error", "-i", source, *codec, output_path]
+    try:
+        completed = subprocess.run(argv, capture_output=True, timeout=TRANSCODE_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Soniox TTS: ffmpeg transcode failed", exc_info=True)
+        return False
+    if completed.returncode != 0:
+        logger.warning(
+            "Soniox TTS: ffmpeg exited %d: %s",
+            completed.returncode, (completed.stderr or b"")[:400].decode("utf-8", "replace"),
+        )
+        return False
+    return True
+
+
+def _deliver(audio: bytes, output_path: str, fmt: Any) -> str:
+    """Write the joined WAV out in the requested format, returning the path used.
+
+    Without a working ffmpeg the WAV is kept and the suffix corrected: the
+    dispatcher uses the path this returns, and an honest .wav plays, while an
+    .mp3 holding RIFF bytes does not.
+    """
+    audio_format = _audio_format(fmt)
+    if audio_format == PARALLEL_AUDIO_FORMAT:
+        Path(output_path).write_bytes(audio)
+        return output_path
+
+    handle, joined = tempfile.mkstemp(suffix=".wav", dir=str(Path(output_path).parent))
+    try:
+        with open(handle, "wb") as tmp:
+            tmp.write(audio)
+        if _transcode(joined, output_path, audio_format):
+            return output_path
+    finally:
+        Path(joined).unlink(missing_ok=True)
+
+    fallback = str(Path(output_path).with_suffix(".wav"))
+    logger.warning(
+        "Soniox TTS: no usable ffmpeg for %s, writing %s instead", audio_format, fallback
+    )
+    Path(fallback).write_bytes(audio)
+    return fallback
 
 
 def _json(response: requests.Response) -> dict[str, Any]:
@@ -308,7 +513,11 @@ class SonioxTTSProvider(TTSProvider):
         format: str = DEFAULT_FORMAT,
         **extra: Any,
     ) -> str:
-        """Synthesize *text* into *output_path* and return that path.
+        """Synthesize *text* into *output_path* and return the path written.
+
+        Usually that is *output_path*; the parallel path may return a sibling
+        ``.wav`` when no ffmpeg is around to convert the joined audio. The
+        dispatcher uses the returned path, so a corrected suffix is honored.
 
         Raises on every failure: the dispatcher turns exceptions into the
         error envelope Hermes shows the user, so an envelope built here
@@ -335,9 +544,15 @@ class SonioxTTSProvider(TTSProvider):
 
         payload = self._payload(text, cfg, voice=voice, model=model, speed=speed, format=format)
         read_timeout = _clamp(cfg.get("timeout"), DEFAULT_TIMEOUT, TIMEOUT_BOUNDS)
+        chunks = _parallel_chunks(text, cfg)
         session = requests.Session()
         session.headers["Authorization"] = f"Bearer {api_key}"
         try:
+            if chunks:
+                return self._synthesize_parallel(
+                    session, f"{base_url}/tts", payload, chunks,
+                    output_path, read_timeout, format=format,
+                )
             audio = self._request_audio(session, f"{base_url}/tts", payload, read_timeout)
         finally:
             session.close()
@@ -350,6 +565,55 @@ class SonioxTTSProvider(TTSProvider):
             payload["audio_format"], len(audio),
         )
         return output_path
+
+    def _synthesize_parallel(
+        self,
+        session: requests.Session,
+        url: str,
+        payload: dict[str, Any],
+        chunks: list[str],
+        output_path: str,
+        read_timeout: float,
+        *,
+        format: str,
+    ) -> str:
+        """Fetch every sub-chunk concurrently, join them, deliver one file.
+
+        Every sub-chunk is requested as 24 kHz mono WAV whatever the caller
+        asked for: same-rate mono PCM concatenates gaplessly, so the join is a
+        byte splice, and the container is converted once at the end. The
+        session is shared on purpose — urllib3's pool is thread-safe and the
+        headers are set before any worker starts.
+        """
+        base = dict(payload, audio_format=PARALLEL_AUDIO_FORMAT, sample_rate=PARALLEL_SAMPLE_RATE)
+        payloads = [dict(base, text=chunk) for chunk in chunks]
+        parts: list[bytes] = []
+        with ThreadPoolExecutor(max_workers=min(PARALLEL_MAX_WORKERS, len(payloads))) as pool:
+            futures = [
+                pool.submit(self._request_audio, session, url, chunk_payload, read_timeout)
+                for chunk_payload in payloads
+            ]
+            # Consumed in submission order, so a chunk that finishes early
+            # still lands in the right place in the joined audio.
+            for index, future in enumerate(futures, start=1):
+                try:
+                    audio = future.result()
+                    self._verify(audio, PARALLEL_AUDIO_FORMAT)
+                    parts.append(_wav_pcm(audio))
+                except Exception as exc:
+                    for pending in futures[index:]:
+                        pending.cancel()
+                    raise ValueError(
+                        f"Soniox TTS failed on sub-chunk {index}/{len(payloads)}: {exc}"
+                    ) from exc
+
+        joined = _wav_bytes(b"".join(parts))
+        result = _deliver(joined, output_path, format)
+        logger.info(
+            "Synthesized %d chars via Soniox in %d parallel chunks (%s, %s, %d bytes)",
+            len(payload["text"]), len(payloads), base["model"], base["voice"], len(joined),
+        )
+        return result
 
     @staticmethod
     def _payload(
@@ -483,3 +747,10 @@ def _voice_entries(model: dict[str, Any]) -> list[dict[str, Any]]:
 def register(ctx) -> None:
     """Register the Soniox TTS provider with the plugin context."""
     ctx.register_tts_provider(SonioxTTSProvider())
+    try:
+        from . import streaming
+    except ImportError:
+        # Loaded outside a package context (standalone tests, exotic loaders):
+        # the file backend still works, only the low-latency path is skipped.
+        return
+    streaming.register_streamer()
